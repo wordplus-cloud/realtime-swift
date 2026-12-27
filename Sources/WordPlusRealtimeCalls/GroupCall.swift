@@ -251,8 +251,13 @@ public final class GroupCall: NSObject, @unchecked Sendable {
     public let name: String
     /// The group call's id, for a call between two people that became one; nil for any other room.
     public let group: String?
-    /// Whether everyone's media in it is encrypted end to end, with a key only the app's server gives out.
+    /// Whether everyone's media in it is encrypted end to end, with a key only the app's server gives out, or only the
+    /// phones in it have (`CallKeys`).
     public let encrypted: Bool
+    /// Whether that key is the phones' own: nothing unencrypted is played then.
+    private let ownKeys: Bool
+    /// The key, for the tests.
+    let usedKey: String?
     public private(set) var state: GroupCallState = .connecting
     /// While a join waits for a place on the mesh: until when, and why. The state stays `connecting`, and the join goes on
     /// by itself. Nil at any other time.
@@ -272,7 +277,9 @@ public final class GroupCall: NSObject, @unchecked Sendable {
     @_spi(WordPlusUI) public var own: (identity: String, info: JSONValue) {
         let joined = me
         let info = joined?.info ?? .null
-        return (joined?.identity ?? tokenIdentity ?? "", info != .null ? info : owner.rt.keyring.openJSON(tokenInfo) ?? .null)
+        let identity = joined?.identity ?? tokenIdentity ?? ""
+        let user = identity.hasPrefix("user_") ? String(identity.dropFirst(5)) : nil
+        return (identity, info != .null ? info : named(owner.rt.keyring.openJSON(tokenInfo) ?? .null, user))
     }
 
     /// Who the room's token makes this app's user, from the moment the join has its place: `sub`, the identity the media
@@ -309,6 +316,9 @@ public final class GroupCall: NSObject, @unchecked Sendable {
     private var endHandlers = CallHandlers<String>()
     private var microphoneOn: Bool
     private var cameraOn: Bool
+    /// How often each was turned on or off, so that one that failed doesn't undo what was asked since.
+    private var microphoneAsks = 0
+    private var cameraAsks = 0
     /// The codec the camera goes out in, what goes behind it and whether this device encodes it in hardware
     /// (`useCodecs`): the built-in rule until the media server's settings or policy say otherwise.
     private var cameraCodec: VideoCodec = .vp8
@@ -366,8 +376,10 @@ public final class GroupCall: NSObject, @unchecked Sendable {
     private var askHandlers = CallHandlers<TurnOnAsk>()
     private var askAnswerHandlers = CallHandlers<TurnOnAnswer>()
 
-    init(owner: RealtimeCalls, name: String, link: GroupOf?, key: String?, microphone: Bool, camera: Bool, moderated: Bool = false, proofs: GroupProofs? = nil, mayRecord: Bool = false, acts: [CallAct]? = nil) {
+    init(owner: RealtimeCalls, name: String, link: GroupOf?, key: String?, microphone: Bool, camera: Bool, moderated: Bool = false, proofs: GroupProofs? = nil, mayRecord: Bool = false, acts: [CallAct]? = nil, ownKeys: Bool = false) {
         self.owner = owner
+        self.ownKeys = ownKeys
+        usedKey = key
         self.name = name
         self.link = link
         self.moderated = moderated
@@ -384,7 +396,7 @@ public final class GroupCall: NSObject, @unchecked Sendable {
         options = RoomOptions(
             adaptiveStream: true,
             dynacast: true,
-            e2eeOptions: (key ?? "").isEmpty ? nil : E2EEOptions(keyProvider: BaseKeyProvider(isSharedKey: true, sharedKey: key))
+            e2eeOptions: (key ?? "").isEmpty ? nil : E2EEOptions(keyProvider: Self.keyProvider(key ?? "", strict: ownKeys))
         )
         room = LiveKit.Room()
         super.init()
@@ -393,6 +405,26 @@ public final class GroupCall: NSObject, @unchecked Sendable {
         room.setMeshSourcesDryHandler { [weak self] dry in
             DispatchQueue.main.async { self?.readStalls(dry) }
         }
+    }
+
+    /// The room's key. `strict`, for a key only the phones in the call have, plays no frame that isn't encrypted with it:
+    /// by default a frame the media server marks as its own goes through in the clear, and so does what arrives before the
+    /// key is ready.
+    static func keyProvider(_ key: String, strict: Bool) -> BaseKeyProvider {
+        guard strict else { return BaseKeyProvider(isSharedKey: true, sharedKey: key) }
+        let provider = BaseKeyProvider(options: KeyProviderOptions(sharedKey: true, uncryptedMagicBytes: Data(), discardFrameWhenCryptorNotReady: true))
+        provider.setKey(key: key, index: 0)
+        return provider
+    }
+
+    /// Whether a track is one to play. Whoever runs the server could otherwise put somebody of their own in the call and be
+    /// heard and seen in it, though never hear it: on the phones' own keys a track that says it isn't encrypted is refused.
+    static func plays(_ encryption: EncryptionType, ownKeys: Bool) -> Bool { !ownKeys || encryption != .none }
+
+    private func refuseUnencrypted(_ publication: RemoteTrackPublication) {
+        guard !Self.plays(publication.encryptionType, ownKeys: ownKeys) else { return }
+        CallLog.write("group: a track that is not encrypted is refused")
+        Task { try? await publication.set(subscribed: false) }
     }
 
     /// The state as it changes.
@@ -801,7 +833,8 @@ public final class GroupCall: NSObject, @unchecked Sendable {
             microphoneOn = newValue
             SystemCalls.shared.microphone(newValue, group: self)
             guard state == .connected || state == .reconnecting else { return }
-            Task { await publishMicrophone(newValue) }
+            microphoneAsks += 1
+            Task { [asked = microphoneAsks] in await sendMicrophone(newValue, asked: asked) }
         }
     }
 
@@ -811,13 +844,36 @@ public final class GroupCall: NSObject, @unchecked Sendable {
         set {
             cameraOn = newValue
             guard state == .connected || state == .reconnecting else { return }
-            Task { await publishCamera(newValue) }
+            cameraAsks += 1
+            Task { [asked = cameraAsks] in await sendCamera(newValue, asked: asked) }
+        }
+    }
+
+    /// The microphone as it was asked for. One that could not go out is off, so no screen shows it as heard, unless it
+    /// was turned on or off again meanwhile.
+    private func sendMicrophone(_ enabled: Bool, asked: Int) async {
+        guard !(await publishMicrophone(enabled)), enabled else { return }
+        await MainActor.run {
+            guard asked == microphoneAsks, microphoneOn, state != .ended else { return }
+            microphoneOn = false
+            SystemCalls.shared.microphone(false, group: self)
+            refresh()
+        }
+    }
+
+    /// The camera as it was asked for, the same way.
+    private func sendCamera(_ enabled: Bool, asked: Int) async {
+        guard !(await publishCamera(enabled)), enabled else { return }
+        await MainActor.run {
+            guard asked == cameraAsks, cameraOn, state != .ended else { return }
+            cameraOn = false
+            refresh()
         }
     }
 
     /// The microphone sent or stopped, opened and published by the media server's settings as they are now
-    /// (`GroupShapes`).
-    private func publishMicrophone(_ enabled: Bool) async {
+    /// (`GroupShapes`). Whether it was.
+    private func publishMicrophone(_ enabled: Bool) async -> Bool {
         let settings = room.meshSettings
         do {
             _ = try await room.localParticipant.setMicrophone(
@@ -825,8 +881,10 @@ public final class GroupCall: NSObject, @unchecked Sendable {
                 captureOptions: GroupShapes.microphoneCapture(settings: settings),
                 publishOptions: GroupShapes.microphone(encrypted: encrypted, settings: settings)
             )
+            return true
         } catch {
             if enabled { publishFailed("microphone", error) }
+            return false
         }
     }
 
@@ -849,8 +907,9 @@ public final class GroupCall: NSObject, @unchecked Sendable {
     }
 
     /// The camera sent or stopped, opened and published by the media server's settings as they are now: its capture,
-    /// codec, layers and the tallest it may go out at in that codec (`GroupShapes`).
-    func publishCamera(_ enabled: Bool) async {
+    /// codec, layers and the tallest it may go out at in that codec (`GroupShapes`). Whether it was.
+    @discardableResult
+    func publishCamera(_ enabled: Bool) async -> Bool {
         let settings = room.meshSettings
         let (codec, backup, hardware, front) = await MainActor.run { (cameraCodec, cameraBackup, cameraHardware, frontCamera) }
         let capture = GroupShapes.cameraCapture(settings: settings, front: front)
@@ -873,7 +932,8 @@ public final class GroupCall: NSObject, @unchecked Sendable {
             if enabled { publishFailed("camera", error) }
         }
         let print = GroupShapes.cameraPrint(settings)
-        await MainActor.run { cameraPrint = enabled && published ? print : nil }
+        await MainActor.run { [published] in cameraPrint = enabled && published ? print : nil }
+        return published
     }
 
     /// The camera out again with the settings it is under now, as the web moves a camera to another codec (the
@@ -1097,8 +1157,8 @@ public final class GroupCall: NSObject, @unchecked Sendable {
             cameraSwitch.failsafe = Self.failsafe(settings, policy: policy)
             CallCodecs.dropSettings = settings
         }
-        if microphoneOn { await publishMicrophone(true) }
-        if cameraOn { await publishCamera(true) }
+        if microphoneOn { await sendMicrophone(true, asked: microphoneAsks) }
+        if cameraOn { await sendCamera(true, asked: cameraAsks) }
         await MainActor.run {
             setState(.connected)
             refresh()
@@ -1412,6 +1472,11 @@ public final class GroupCall: NSObject, @unchecked Sendable {
         if sent { try? await Task.sleep(nanoseconds: 200_000_000) }
     }
 
+    /// What a call says of somebody, with who they are as the app's own keys know them (`CallKeys.person`).
+    private func named(_ info: JSONValue, _ user: String?) -> JSONValue {
+        IncomingCall.named(info, by: user.flatMap { RealtimeCalls.keys?.person($0, in: name) })
+    }
+
     /// Someone in the room as `people` and `me` tell them.
     private func person(_ participant: Participant) -> GroupPerson? {
         guard let identity = participant.identity?.stringValue else { return nil }
@@ -1423,7 +1488,7 @@ public final class GroupCall: NSObject, @unchecked Sendable {
         return GroupPerson(
             identity: identity,
             user: user,
-            info: owner.rt.keyring.openJSON(sealed) ?? .null,
+            info: named(owner.rt.keyring.openJSON(sealed) ?? .null, user),
             camera: tracks.contains { $0.source == .camera && !$0.isMuted },
             microphone: tracks.contains { $0.source == .microphone && !$0.isMuted },
             speaking: participant.isSpeaking,
@@ -1615,7 +1680,12 @@ extension GroupCall: RoomDelegate {
     }
 
     public func room(_ room: LiveKit.Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
+        refuseUnencrypted(publication)
         DispatchQueue.main.async { self.refresh() }
+    }
+
+    public func room(_ room: LiveKit.Room, participant: RemoteParticipant, didPublishTrack publication: RemoteTrackPublication) {
+        refuseUnencrypted(publication)
     }
 
     public func room(_ room: LiveKit.Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
@@ -1634,13 +1704,20 @@ extension GroupCall: RoomDelegate {
     }
 
     public func room(_ room: LiveKit.Room, participant: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
-        guard publication.source == .screenShareVideo else { return }
-        DispatchQueue.main.async { self.screenHandlers.fire(true) }
+        let isScreen = publication.source == .screenShareVideo
+        DispatchQueue.main.async {
+            if isScreen { self.screenHandlers.fire(true) }
+            // Its own microphone and camera too: with nobody else in the call no other event says that they are on.
+            self.refresh()
+        }
     }
 
     public func room(_ room: LiveKit.Room, participant: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
-        guard publication.source == .screenShareVideo else { return }
-        DispatchQueue.main.async { self.screenHandlers.fire(false) }
+        let isScreen = publication.source == .screenShareVideo
+        DispatchQueue.main.async {
+            if isScreen { self.screenHandlers.fire(false) }
+            self.refresh()
+        }
     }
 
     public func room(_ room: LiveKit.Room, participant: RemoteParticipant, didUnpublishTrack publication: RemoteTrackPublication) {
@@ -1693,7 +1770,7 @@ extension GroupCall: RoomDelegate {
             if can.micHeld, self.microphoneOn {
                 self.microphoneOn = false
                 SystemCalls.shared.microphone(false, group: self)
-                Task { await self.publishMicrophone(false) }
+                Task { _ = await self.publishMicrophone(false) }
             }
             self.permissionHandlers.fire(can)
         }

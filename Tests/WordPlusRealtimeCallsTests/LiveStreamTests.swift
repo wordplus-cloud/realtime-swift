@@ -283,6 +283,29 @@ final class LiveStreamTests: XCTestCase {
         XCTAssertEqual(asked, ["unstage u:34"])
     }
 
+    /// A host back at a stream that ended before: the chat's hello repeats `ended` after the join's own answer said it,
+    /// and the preview the host started meanwhile stays (the Kotlin SDK's twin stopped it, and goLive() answered
+    /// `publish_failed` on the live cloud, 2026-11-19). The stream ending while this app is in it still stops it.
+    func testAHostsPreviewOutlivesTheEndRepeatedAndStopsAtAnEnd() async throws {
+        let s = stream()
+        let host = #"{"stream": {"id": "show:1", "state": "ended"}, "you": {"identity": "u:42", "role": "host"}}"#
+        s.apply("hello", json(host))
+        try await s.preview(camera: false, microphone: true)
+        XCTAssertTrue(s.microphone)
+        XCTAssertEqual(s.tiles.map(\.identity), ["local"], "the host is on their own stage before it is live")
+        try await s.setMicrophone(false)
+        XCTAssertTrue(s.tiles.isEmpty, "and off it with nothing on")
+        try await s.setMicrophone(true)
+
+        s.apply("hello", json(host))
+        XCTAssertTrue(s.microphone, "the end said again leaves the preview")
+
+        s.apply("hello", json(live))
+        XCTAssertTrue(s.microphone)
+        s.apply("hello", json(host))
+        XCTAssertFalse(s.microphone, "the stream ending stops it")
+    }
+
     func testAViewerOffStageSendsNothing() async {
         let s = stream()
         s.apply("hello", json(hello))

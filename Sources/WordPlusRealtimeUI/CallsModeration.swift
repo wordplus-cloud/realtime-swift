@@ -117,6 +117,17 @@ enum CallsModeration {
         // The room's own rules, where the call carries them: an engine without them (the SDK's) offers none.
         if engine.carriesRoomRules {
             entries += roomRules( others: others, broadcast: broadcast )
+            if engine.hasReactions, let blocks = engine.reactionBlocks {
+                let blocked = blocks.contains("everyone")
+                entries.insert( .row( .init(
+                    key: "room-reactions", icon: CallsIcons.reaction,
+                    label: CallsTheme.string( "block_all_reactions", fallback: "Block Reactions for Everyone" ),
+                    note: CallsTheme.string( "block_all_reactions_note", fallback: "No one can send reactions until you turn this off." ),
+                    on: blocked
+                ) { done in
+                    engine.groupAdmin( action: blocked ? "allow_all_reactions" : "block_all_reactions" ) { _ in done() }
+                } ), at: 1 )
+            }
         }
 
         entries.append( .row( .init(
@@ -270,8 +281,8 @@ enum CallsModeration {
         )
     }
 
-    /// Pin for Me, this user's own and anyone's: while someone is in the spotlight, a new pin says it waits for it.
-    static func pinForMeRow( _ identity: String, screen: CallsScreen, spotlit: Bool ) -> CallsPopover.Row {
+    /// Pin for Me, this user's own and anyone's, where CallsSpotlight.pinOffered offers it.
+    static func pinForMeRow( _ identity: String, screen: CallsScreen ) -> CallsPopover.Row {
         let pinned = screen.pinnedForMe.contains( identity )
 
         return .init(
@@ -279,10 +290,7 @@ enum CallsModeration {
             icon: pinned ? CallsIcons.pinOff : CallsIcons.pin,
             label: pinned
                 ? CallsTheme.string( "unpin_for_me", fallback: "Unpin for Me" )
-                : CallsTheme.string( "pin_for_me", fallback: "Pin for Me" ),
-            note: spotlit && !pinned
-                ? CallsTheme.string( "pin_for_me_waits", fallback: "On your screen once nobody is in the spotlight." )
-                : nil
+                : CallsTheme.string( "pin_for_me", fallback: "Pin for Me" )
         ) { [weak screen] done in
             screen?.togglePinForMe( identity )
             done()
@@ -380,10 +388,22 @@ enum CallsModeration {
                     : row( "pin", CallsIcons.pin, "pin_participant", "Pin Participant", "pin_participant" ) )
             }
 
-            entries.append( .row( pinForMeRow( identity, screen: screen, spotlit: !spotlit.isEmpty ) ) )
+            if CallsSpotlight.pinOffered( identity, pinned: screen.pinnedForMe, spotlit: spotlit ) {
+                entries.append( .row( pinForMeRow( identity, screen: screen ) ) )
+            }
         }
 
         guard !person.isLocal else { return entries }
+
+        if engine.hasReactions, let blocks = engine.reactionBlocks {
+            let blocked = blocks.contains(identity)
+            entries.append( .row( .init(
+                key: "block-reactions", icon: CallsIcons.reaction,
+                label: CallsTheme.string( "block_reactions", fallback: "Block Reactions" ),
+                note: blocks.contains("everyone") ? CallsTheme.string( "all_reactions_blocked", fallback: "Reactions are also blocked for everyone." ) : nil,
+                on: blocked, run: act( blocked ? "allow_reactions" : "block_reactions" )
+            ) ) )
+        }
 
         // `micMuted` is the moderator's own doing, which Allow Microphone undoes. A mute holds the microphone off until
         // then: where it is off already, the row says that, as "Mute Microphone" reads as if it were on. Each where the
@@ -509,14 +529,17 @@ enum CallsSpotlight {
         return spotlit
     }
 
-    /// The main tiles, by identity, in their order: the spotlight while anyone is in it, else this user's own pins, and
-    /// in broadcast mode with either the speakers.
+    /// The main tiles, by identity, in their order: the spotlight while anyone is in it, else this user's own pins, else
+    /// in broadcast mode the speakers, as the web's mainKeys. A pin beside the speakers made it one main tile of the same
+    /// size among them, so pinning a speaker changed nothing on screen.
     static func main( _ people: [ CallsRoomParticipant ], spotlight: [ String ], pinned: [ String ], broadcast: Bool ) -> [ String ] {
         let spotlit = spotlit( people, spotlight: spotlight )
 
         guard spotlit.isEmpty else { return spotlit }
 
         var main = pinned.filter { identity in people.contains( where: { $0.identity == identity } ) }
+
+        guard main.isEmpty else { return main }
 
         if broadcast {
             for person in people where ( person.canPublish || person.canAdmin ) && !main.contains( person.identity ) {
@@ -525,6 +548,12 @@ enum CallsSpotlight {
         }
 
         return main
+    }
+
+    /// Whether Pin for Me is offered for someone, as the web's usePinOffered: while nobody is in the spotlight, which comes
+    /// first and would keep the pin waiting, and for a tile already pinned in any case, so its Unpin for Me stays.
+    static func pinOffered( _ identity: String, pinned: [ String ], spotlit: [ String ] ) -> Bool {
+        spotlit.isEmpty || pinned.contains( identity )
     }
 
     /// Pin for Me's pins once the people changed: someone who leaves is unpinned, so coming back they are a tile like

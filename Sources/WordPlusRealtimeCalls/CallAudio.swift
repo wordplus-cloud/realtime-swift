@@ -15,8 +15,8 @@ import LiveKitWebRTC
 /// The category is still ours to set, because only we know whether this is an audio or a video call, and the two want
 /// different defaults: a video call belongs on the speaker, an audio call at the ear.
 ///
-/// Without `SystemCalls`, or where CallKit cannot be used (a simulator, mainland China), nothing here changes anything:
-/// the stack and LiveKit run the session as they always have.
+/// Without `SystemCalls`, or where CallKit cannot be used (a simulator, mainland China), the stack and LiveKit run the
+/// session themselves. For a call between two the stack still has to be told what the call needs (`prepareStack`).
 enum CallAudio {
     /// Whether CallKit owns the session: `SystemCalls` started where CallKit runs.
     private(set) static var callKit = false
@@ -87,18 +87,37 @@ enum CallAudio {
         session.isAudioEnabled = false
     }
 
+    /// What a call asks of the session.
+    ///
+    /// A video call is held away from the face, so it starts on the speaker. An audio call starts at the earpiece and
+    /// the person moves it if they want to.
+    private static func options(video: Bool) -> AVAudioSession.CategoryOptions {
+        let options: AVAudioSession.CategoryOptions = [bluetoothHeadsets, .allowBluetoothA2DP, .allowAirPlay]
+        return video ? options.union(.defaultToSpeaker) : options
+    }
+
+    /// Tells the stack what the session of a call between two is, before its audio unit starts.
+    ///
+    /// The stack puts the session on a configuration of its own whenever its audio unit starts, over whatever is set by
+    /// then. This build of it takes that configuration, once, from the session as it is at first use: in an app that has
+    /// played nothing yet that is `.soloAmbient`, which has no input, so the unit failed to start
+    /// (`AUIOClient_StartIO failed (-66637)`) and the other side heard nothing for the whole call, while this side heard
+    /// them. After a stream it would be `.playback`. So it is said for every call.
+    static func prepareStack(video: Bool) {
+        let configuration = LKRTCAudioSessionConfiguration.webRTC()
+        configuration.category = AVAudioSession.Category.playAndRecord.rawValue
+        configuration.mode = (video ? AVAudioSession.Mode.videoChat : .voiceChat).rawValue
+        configuration.categoryOptions = options(video: video)
+        LKRTCAudioSessionConfiguration.setWebRTC(configuration)
+    }
+
     /// Configure, not activate, the session for the call about to run.
     static func configure(video: Bool) {
+        prepareStack(video: video)
         guard callKit else { return }
 
-        var options: AVAudioSession.CategoryOptions = [bluetoothHeadsets, .allowBluetoothA2DP, .allowAirPlay]
-
-        // A video call is held away from the face, so it starts on the speaker. An audio call starts at the earpiece
-        // and the person moves it if they want to.
-        if video { options.insert(.defaultToSpeaker) }
-
         do {
-            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: video ? .videoChat : .voiceChat, options: options)
+            try AVAudioSession.sharedInstance().setCategory(.playAndRecord, mode: video ? .videoChat : .voiceChat, options: options(video: video))
         } catch {
             // A session that will not take the category still carries the call. It simply routes it less well.
         }
@@ -174,8 +193,9 @@ enum CallAudio {
 
 #else
 
-/// macOS has no CallKit, and its calls run the session as they always have: nothing here changes anything.
+/// macOS has no CallKit and no audio session: nothing here changes anything.
 enum CallAudio {
+    static func prepareStack(video: Bool) {}
     static func takeSessionWithoutCallKit() {}
     static func giveSessionBackToCallKit() {}
     static func configure(video: Bool) {}

@@ -76,7 +76,7 @@ public struct CallAsk: Equatable, Sendable {
 public final class RealtimeCalls: @unchecked Sendable {
     /// This package's version, which a group call's join names to the media server (`rtc_app`, "realtime-swift/…"):
     /// the release's, as `scripts/embed-ui.sh` has it.
-    public static let version = "1.1.1"
+    public static let version = "1.2.0"
 
     private static let lock = NSLock()
     private static var byConnection: [ObjectIdentifier: RealtimeCalls] = [:]
@@ -89,6 +89,15 @@ public final class RealtimeCalls: @unchecked Sendable {
         let calls = RealtimeCalls(rt)
         byConnection[ObjectIdentifier(rt)] = calls
         return calls
+    }
+
+    private static var appKeys: CallKeys?
+
+    /// The app's own part in calls whose keys only the two phones have (`CallKeys`). Set once, as the app launches. Nil,
+    /// as it comes, leaves the keys to the app's server.
+    public static var keys: CallKeys? {
+        get { lock.withLock { appKeys } }
+        set { lock.withLock { appKeys = newValue } }
     }
 
     let rt: Realtime
@@ -106,10 +115,14 @@ public final class RealtimeCalls: @unchecked Sendable {
     private var groups: [String: GroupCall] = [:]
     /// When this app was last taken out of a group call or saw it end, by its name (`afterOut`). On the main queue.
     private var outAt: [String: Date] = [:]
-    // The line and its renewal: on the module queue.
-    private var line: (token: String, exp: Double)?
+    // The lines and their renewal: on the module queue. By whom each is for, "" for the connection's own user.
+    private var lines: [String: (token: String, exp: Double)] = [:]
     private var lineRenewal: DispatchWorkItem?
     private var ringOn = true
+    private let usersLock = NSLock()
+    private var _users: [String]?
+    /// Whom this phone is rung for, where the app said (`ring(for:)`).
+    private var users: [String]? { usersLock.withLock { _users } }
 
     private init(_ rt: Realtime) {
         self.rt = rt
@@ -123,7 +136,7 @@ public final class RealtimeCalls: @unchecked Sendable {
         // On every socket before it takes over, the line is held there too.
         rt.addHold { [weak self] socket, done in
             guard let self else { return done() }
-            self.holdLine(via: socket, done)
+            self.holdLines(via: socket, done)
         }
         // A connect after a drop, and a move: each call joins on the socket the app has now.
         let changed: () -> Void = { [weak self] in
@@ -133,7 +146,26 @@ public final class RealtimeCalls: @unchecked Sendable {
         rt.on("moved") { _, _ in changed() }
         rt.moduleQueue.async { [weak self] in
             guard let self, let socket = rt.currentSocket else { return }
-            self.holdLine(via: socket) {}
+            self.holdLines(via: socket) {}
+        }
+    }
+
+    /// Whose calls ring this phone, for an app where one phone is several users: somebody else in each family, team or
+    /// account it is signed in to. Each has a line of its own on the one connection, asked of the calls route by itself
+    /// (`{ line: true, as: user }`), and so does everything done for a call of theirs (`as`), so the app's server goes by
+    /// `as` once it has checked the request is that user's (`RealtimeOptions.request` sees each one). Called again as they
+    /// change: who isn't in the list any more is rung no longer, on this phone closed either.
+    public func ring(for users: [String]) {
+        var seen = Set<String>()
+        let users = users.filter { !$0.isEmpty && seen.insert($0).inserted }
+        let before: [String] = usersLock.withLock {
+            defer { _users = users }
+            return _users ?? [""]
+        }
+        rt.moduleQueue.async { [self] in
+            // The connection's own user had no line yet, where the app says whom to ring before it connects.
+            for gone in before where !users.contains(gone) && (!gone.isEmpty || lines[gone] != nil) { letGo(gone) }
+            if ringOn, let socket = rt.currentSocket { holdLines(via: socket) {} }
         }
     }
 
@@ -189,6 +221,8 @@ public final class RealtimeCalls: @unchecked Sendable {
     /// code.
     @MainActor
     public func start(_ name: String, to user: String, type: CallType = .video) async throws -> Call {
+        // The rule's token rings the other phone with what the server says alone, so no secret of this one gets there.
+        guard Self.keys == nil else { throw CallError("no_key") }
         let name = try CallName.named(name, me: rt.user, id: user)
         let id = CallSignaling.randomId(20)
         let request: [String: Any] = ["call": name, "id": id, "role": "caller", "to": RealtimeCalls.userValue(user), "type": type.rawValue]
@@ -206,14 +240,21 @@ public final class RealtimeCalls: @unchecked Sendable {
     /// may make it, and rings the person it names. The calls route isn't asked. A token rings once, so each call takes a new
     /// one. The person called needs no token of their own to answer. Throws its code: `bad_token` for what isn't a token,
     /// `forbidden` for one made for another user.
+    ///
+    /// `secret` is for an app with keys of its own (`CallKeys`): the 32 random bytes this phone drew for the call, which
+    /// went sealed to the other one in the token's `info`. The call's keys are made of it, and those in the token are not
+    /// used. `no_key` for a secret too short, and for none in such an app.
     @MainActor
-    public func startCall(_ token: String) async throws -> Call {
+    public func startCall(_ token: String, secret: Data? = nil) async throws -> Call {
         guard let made = CallTokens.call(token) else { throw CallError("bad_token") }
         guard !madeForAnother(made.pair[0]) else { throw CallError("forbidden") }
+        let own = secret != nil || Self.keys != nil
+        let grant = own ? try Self.keyed(made.grant, secret: secret, id: made.id, caller: made.pair[0], callee: made.to) : made.grant
 
         // Its proof of being in the call gets it a new token through the calls route, should the call outlast this one.
-        let request: [String: Any] = ["call": made.call, "id": made.id, "role": "caller", "to": RealtimeCalls.userValue(made.to), "type": made.type.rawValue, "member": made.member]
-        let call = Call(owner: self, id: made.id, name: made.call, type: made.type, role: .caller, peer: made.to, peerInfo: .null, request: request, grant: made.grant)
+        var request: [String: Any] = ["call": made.call, "id": made.id, "role": "caller", "to": RealtimeCalls.userValue(made.to), "type": made.type.rawValue, "member": made.member]
+        if users != nil { request["as"] = RealtimeCalls.userValue(made.pair[0]) }
+        let call = Call(owner: self, id: made.id, name: made.call, type: made.type, role: .caller, peer: made.to, peerInfo: .null, request: request, grant: grant, ownKeys: own)
         active[made.id] = call
         // The system knows of it before it starts, which gives it the audio session (SystemCalls, when started).
         SystemCalls.shared.outgoing(call)
@@ -254,9 +295,19 @@ public final class RealtimeCalls: @unchecked Sendable {
         return call
     }
 
-    /// Whether a token of the app's server was made for a user other than this connection's. An app the server hasn't
-    /// named yet has nobody to compare with, and the realtime server goes by the token.
+    /// The app's server's answer with the call's keys made of the phones' secret in place of its own.
+    private static func keyed(_ grant: [String: Any], secret: Data?, id: String, caller: String, callee: String) throws -> [String: Any] {
+        guard let secret, let made = CallSecret(secret, id: id, caller: caller, callee: callee) else { throw CallError("no_key") }
+        var grant = grant
+        grant["key"] = made.signalKey
+        grant["media_key"] = made.mediaKey
+        return grant
+    }
+
+    /// Whether a token of the app's server was made for a user other than this connection's, or those it is rung for. An
+    /// app the server hasn't named yet has nobody to compare with, and the realtime server goes by the token.
     private func madeForAnother(_ user: String?) -> Bool {
+        if let users { return !users.contains { Self.user(.string($0)) == user } }
         guard let me = rt.user else { return false }
         return user != Self.user(.string(me))
     }
@@ -265,6 +316,7 @@ public final class RealtimeCalls: @unchecked Sendable {
     /// `microphone` or `camera` say so. Throws its code.
     @MainActor
     public func group(_ name: String, type: CallType = .video) async throws -> GroupCall {
+        guard Self.keys == nil else { throw CallError("no_key") }
         await afterOut(name)
         let grant = try await authorize(["room": name, "type": type.rawValue])
         // Whether the call's rule lets this user record it: the answer's `record`, which `canRecord` offers. The acts the
@@ -282,22 +334,30 @@ public final class RealtimeCalls: @unchecked Sendable {
     /// another refusal of the realtime server: `banned` for someone a host banned, while the ban holds (its end in
     /// `CallError.until`, nil for a ban until the call ends), and `locked` for a locked call they weren't in, or were
     /// removed from.
+    ///
+    /// `secret` is for an app with keys of its own (`CallKeys`): the 32 random bytes whoever started the call drew for it,
+    /// which reached this phone sealed. The key the call's media is encrypted with is made of it and of the call's name, a
+    /// key in the token is not used, and what others send unencrypted is not played. `no_key` for a secret too short, and
+    /// for none in such an app.
     @MainActor
-    public func joinGroupCall(_ token: String) async throws -> GroupCall {
+    public func joinGroupCall(_ token: String, secret: Data? = nil) async throws -> GroupCall {
         guard let made = CallTokens.groupCall(token) else { throw CallError("bad_token") }
         guard !madeForAnother(made.user) else { throw CallError("forbidden") }
-        return try await intoRoom(made.room, token: made.token, mediaKey: made.mediaKey, type: made.type, proofs: made.proofs, appActs: made.acts)
+        let own = secret != nil || Self.keys != nil
+        let ownKey = secret.flatMap { CallSecret.group($0, name: made.room) }
+        if own, ownKey == nil { throw CallError("no_key") }
+        return try await intoRoom(made.room, token: made.token, mediaKey: own ? ownKey : made.mediaKey, type: made.type, proofs: made.proofs, appActs: made.acts, ownKeys: own)
     }
 
     /// A place in the group call's room, with its token, and the room connecting in the background. What it offers is
     /// what the realtime server's place and the app's package both name (`CallAct.offered`), and a refusal is the
     /// server's code (`banned`, `locked` …), with when a ban ends where the server says it.
     @MainActor
-    private func intoRoom(_ name: String, token: String, mediaKey: String?, type: CallType, proofs: GroupProofs?, mayRecord: Bool = false, appActs: [String]? = nil) async throws -> GroupCall {
+    private func intoRoom(_ name: String, token: String, mediaKey: String?, type: CallType, proofs: GroupProofs?, mayRecord: Bool = false, appActs: [String]? = nil, ownKeys: Bool = false) async throws -> GroupCall {
         let place = await ask("room", ["tab": .string(rt.tab), "token": .string(token)])
         guard place?["ok"]?.bool == true else { throw Self.refusedJoin(place) }
         let acts = CallAct.offered(server: CallAct.names(place?["acts"]), app: appActs)
-        let room = GroupCall(owner: self, name: name, link: nil, key: mediaKey, microphone: false, camera: false, moderated: true, proofs: proofs, mayRecord: mayRecord, acts: acts)
+        let room = GroupCall(owner: self, name: name, link: nil, key: mediaKey, microphone: false, camera: false, moderated: true, proofs: proofs, mayRecord: mayRecord, acts: acts, ownKeys: ownKeys)
         room.onEnded { [weak self] reason in
             if reason == "removed" || reason == "closed" { self?.outAt[name] = Date() }
         }
@@ -330,27 +390,37 @@ public final class RealtimeCalls: @unchecked Sendable {
         return out
     }
 
-    /// Stops holding this app's line: its user's calls no longer ring here, nor on this phone with the app closed (as an
-    /// app signs its user out).
+    /// Stops holding this app's line, or lines: its user's calls no longer ring here, nor on this phone with the app closed
+    /// (as an app signs its user out).
     public func stopRinging() {
-        let push = SystemCalls.shared.unlinePush()
+        let held = users ?? [""]
         rt.moduleQueue.async { [self] in
             ringOn = false
             lineRenewal?.cancel()
             lineRenewal = nil
-            var payload: [String: JSONValue] = ["tab": .string(rt.tab)]
-            if let push { payload["push"] = push }
-            rt.currentSocket?.emit("unline", .object(payload))
+            held.forEach(letGo)
         }
     }
 
-    // MARK: - For SystemCalls
+    /// Lets a line go, on the module queue: it rings here no more, nor on this phone closed.
+    private func letGo(_ user: String) {
+        lines[user] = nil
+        var payload: [String: JSONValue] = ["tab": .string(tab(of: user))]
+        if let push = SystemCalls.shared.unlinePush(for: user) { payload["push"] = push }
+        rt.currentSocket?.emit("unline", .object(payload))
+    }
 
-    /// Holds the line again on the socket the connection has now: the phone's push token came or changed.
+    /// What a line is held under: the realtime server keeps one for each tab, so each user of a phone with several has one
+    /// of their own.
+    private func tab(of user: String) -> String {
+        user.isEmpty ? rt.tab : rt.tab + "-" + SystemCalls.mark(of: user)
+    }
+
+    /// The lines asked for again on the connection's socket, as the phone's push token changes.
     func refreshLine() {
         rt.moduleQueue.async { [self] in
             guard ringOn, let socket = rt.currentSocket else { return }
-            holdLine(via: socket) {}
+            holdLines(via: socket) {}
         }
     }
 
@@ -376,6 +446,7 @@ public final class RealtimeCalls: @unchecked Sendable {
     /// place in its room.
     @MainActor
     func answerGroup(_ incoming: IncomingCall, group: String) async throws -> GroupCall {
+        guard Self.keys == nil else { throw CallError("no_key") }
         var request: [String: Any] = ["call": incoming.call, "id": incoming.id, "role": "callee", "from": RealtimeCalls.userValue(incoming.from), "type": incoming.type.rawValue, "group": group]
         if let pair = incoming.pair { request["pair"] = pair }
         if let ring = incoming.ring { request["ring"] = ring }
@@ -515,8 +586,8 @@ public final class RealtimeCalls: @unchecked Sendable {
 
     /// The room a call moves to when neither the direct path nor TURN carries it, encrypted with the call's key.
     @MainActor
-    func handoffRoom(name: String, ticket: CallRoomTicket, mediaKey: String?, microphone: Bool, camera: Bool) -> GroupCall {
-        let room = GroupCall(owner: self, name: name, link: nil, key: mediaKey, microphone: microphone, camera: camera)
+    func handoffRoom(name: String, ticket: CallRoomTicket, mediaKey: String?, microphone: Bool, camera: Bool, ownKeys: Bool = false) -> GroupCall {
+        let room = GroupCall(owner: self, name: name, link: nil, key: mediaKey, microphone: microphone, camera: camera, ownKeys: ownKeys)
         connect(room, place: ["server": .string(ticket.server ?? ""), "token": .string(ticket.token)])
         return room
     }
@@ -526,8 +597,18 @@ public final class RealtimeCalls: @unchecked Sendable {
         var request: [String: Any] = ["call": incoming.call, "id": incoming.id, "role": "callee", "from": RealtimeCalls.userValue(incoming.from), "type": incoming.type.rawValue]
         // A call from a token of the app's server brought the proof that this user was rung, which is all the calls route needs.
         if let ring = incoming.ring { request["ring"] = ring }
-        let grant = try await authorize(request)
-        let call = Call(owner: self, id: incoming.id, name: incoming.call, type: incoming.type, role: .callee, peer: incoming.from, peerInfo: incoming.info, request: request, grant: grant)
+        if let user = incoming.user { request["as"] = RealtimeCalls.userValue(user) }
+        // Opened before the server is asked: a call this phone has no key for is not answered.
+        let own = Self.keys != nil
+        let secret = incoming.secret
+        if own, secret == nil { throw CallError("no_key") }
+        var grant = try await authorize(request)
+        if own {
+            // The relay's token says whom the call rings, where the ring didn't.
+            guard let me = incoming.user ?? rt.user ?? Self.subject(of: grant["token"] as? String) else { throw CallError("no_key") }
+            grant = try Self.keyed(grant, secret: secret, id: incoming.id, caller: incoming.from, callee: me)
+        }
+        let call = Call(owner: self, id: incoming.id, name: incoming.call, type: incoming.type, role: .callee, peer: incoming.from, peerInfo: incoming.info, request: request, grant: grant, ownKeys: own)
         ringing[incoming.id] = nil
         active[incoming.id] = call
         try await call.begin()
@@ -537,7 +618,7 @@ public final class RealtimeCalls: @unchecked Sendable {
 
     func decline(_ incoming: IncomingCall, reason: String) async throws {
         ringing[incoming.id] = nil
-        let reply = await ask("decline", ["tab": .string(rt.tab), "id": .string(incoming.id), "reason": .string(reason)])
+        let reply = await ask("decline", ["tab": .string(tab(of: incoming.user ?? "")), "id": .string(incoming.id), "reason": .string(reason)])
         guard reply?["ok"]?.bool == true else { throw CallError(reply?["error"]?.string ?? "server") }
     }
 
@@ -666,71 +747,95 @@ public final class RealtimeCalls: @unchecked Sendable {
 
     // MARK: - The line, on the module queue
 
-    /// Holds the line on a socket, asking the app's server for it when it has none or it runs out within a minute.
-    private func holdLine(via socket: ModuleSocket, _ done: @escaping () -> Void) {
+    /// Holds every line on a socket, then says so. What a push reported and no line brought is over, once each has answered.
+    private func holdLines(via socket: ModuleSocket, _ done: @escaping () -> Void) {
         // The line is `/channels`' own: on another product's namespace, its calls ring that product's way.
         guard ringOn, rt.namespace == RealtimeOptions.channels else { return done() }
-        let now = Date().timeIntervalSince1970
-        if let held = line, held.exp - now > 60 {
-            return sendLine(held.token, via: socket, done)
+        let askedAt = Date()
+        let all = DispatchGroup()
+        var ringing = Set<String>()
+        var everyone = true
+        for user in users ?? [""] {
+            all.enter()
+            holdLine(of: user, via: socket) { rings in
+                if let rings { ringing.formUnion(rings) } else { everyone = false }
+                all.leave()
+            }
         }
+        all.notify(queue: rt.moduleQueue) { [self] in
+            if everyone { SystemCalls.shared.lineHeld(ringing: ringing, askedAt: askedAt, keyring: rt.keyring) }
+            scheduleLineRenewal()
+            done()
+        }
+    }
+
+    /// Holds a user's line on a socket, asking the app's server for it when it has none or it runs out within a minute:
+    /// the ids of what rings on it, or nil when it isn't held.
+    private func holdLine(of user: String, via socket: ModuleSocket, _ done: @escaping (Set<String>?) -> Void) {
+        let now = Date().timeIntervalSince1970
+        if let held = lines[user], held.exp - now > 60 {
+            return sendLine(of: user, held.token, via: socket, done)
+        }
+        var request: [String: Any] = ["line": true]
+        if !user.isEmpty { request["as"] = RealtimeCalls.userValue(user) }
         Task {
             do {
-                let grant = try await authorize(["line": true])
+                let grant = try await authorize(request)
                 let token = grant["token"] as? String ?? ""
                 let exp = (grant["exp"] as? NSNumber)?.doubleValue ?? (Date().timeIntervalSince1970 + 3600)
                 rt.moduleQueue.async { [self] in
-                    line = (token, exp)
-                    sendLine(token, via: socket, done)
+                    // Taken off meanwhile: not held after all.
+                    guard ringOn, (users ?? [""]).contains(user) else { return done(nil) }
+                    lines[user] = (token, exp)
+                    sendLine(of: user, token, via: socket, done)
                 }
             } catch {
                 // An app with no signed-in user has no line: nothing rings here.
                 let code = (error as? CallError)?.code ?? "auth_failed"
                 rt.moduleQueue.async { [self] in
-                    line = nil
+                    lines[user] = nil
                     if code != "no_user" { fail(code) }
-                    done()
+                    done(nil)
                 }
             }
         }
     }
 
-    private func sendLine(_ token: String, via socket: ModuleSocket, _ done: @escaping () -> Void) {
-        var payload: [String: JSONValue] = ["tab": .string(rt.tab), "token": .string(token)]
+    private func sendLine(of user: String, _ token: String, via socket: ModuleSocket, _ done: @escaping (Set<String>?) -> Void) {
+        var payload: [String: JSONValue] = ["tab": .string(tab(of: user)), "token": .string(token)]
         // This phone, so its user's calls ring it with the app closed too (SystemCalls).
-        if let push = SystemCalls.shared.linePush() { payload["push"] = push }
-        let askedAt = Date()
+        if let push = SystemCalls.shared.linePush(for: user) { payload["push"] = push }
         socket.emit("line", .object(payload), timeout: 8) { [self] reply in
             rt.moduleQueue.async { [self] in
-                defer { done() }
                 guard let reply, reply["ok"]?.bool == true else {
-                    if reply?["error"]?.string == "expired" { line = nil }
+                    if reply?["error"]?.string == "expired" { lines[user] = nil }
                     if let reply { fail(reply["error"]?.string ?? "server") }
-                    return
+                    return done(nil)
                 }
                 var ids = Set<String>()
                 for ring in reply["ringing"]?.array ?? [] {
                     if let message = ring.anyValue as? [String: Any] {
                         if let id = message["id"] as? String { ids.insert(id) }
-                        incomingRing(message, info: ring["info"] ?? .null)
+                        incomingRing(message, info: ring["info"] ?? .null, for: user)
                     }
                 }
-                SystemCalls.shared.lineHeld(ringing: ids, askedAt: askedAt, keyring: rt.keyring)
-                scheduleLineRenewal()
+                done(ids)
             }
         }
     }
 
+    /// The lines asked for again ten minutes before the first of them runs out.
     private func scheduleLineRenewal() {
         lineRenewal?.cancel()
-        guard let held = line else { return }
+        guard let first = lines.values.map(\.exp).min() else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            self.line = nil
-            if let socket = self.rt.currentSocket { self.holdLine(via: socket) {} }
+            let soon = Date().timeIntervalSince1970 + 660
+            self.lines = self.lines.filter { $0.value.exp > soon }
+            if let socket = self.rt.currentSocket { self.holdLines(via: socket) {} }
         }
         lineRenewal = work
-        rt.moduleQueue.asyncAfter(deadline: .now() + max(30, held.exp - 600 - Date().timeIntervalSince1970), execute: work)
+        rt.moduleQueue.asyncAfter(deadline: .now() + max(30, first - 600 - Date().timeIntervalSince1970), execute: work)
     }
 
     func fail(_ code: String) {
@@ -741,7 +846,7 @@ public final class RealtimeCalls: @unchecked Sendable {
         guard let id = message["id"] as? String else { return }
         switch message["op"] as? String {
         case "incoming":
-            incomingRing(message, info: info)
+            incomingRing(message, info: info, for: Self.user(JSONValue.from(any: message["user"] ?? NSNull())) ?? "")
         case "ring_over":
             let reason = message["reason"] as? String ?? "ended"
             DispatchQueue.main.async {
@@ -758,13 +863,16 @@ public final class RealtimeCalls: @unchecked Sendable {
     }
 
     /// A call ringing: shown once the caller's info opens (the app's server seals it with the day's key).
-    private func incomingRing(_ message: [String: Any], info: JSONValue) {
+    private func incomingRing(_ message: [String: Any], info: JSONValue, for user: String) {
         rt.ensureKeys(for: info) { [weak self] in
             guard let self else { return }
             let opened = self.rt.keyring.openJSON(info) ?? .null
             DispatchQueue.main.async {
                 guard let id = message["id"] as? String, self.ringing[id] == nil, self.active[id] == nil else { return }
-                let incoming = IncomingCall(owner: self, message: message, info: opened)
+                // Whom it rings is named only where the phone is rung for several.
+                let whom = self.users?.first { Self.user(.string($0)) == Self.user(.string(user)) }
+                if self.users != nil, whom == nil { return }
+                let incoming = IncomingCall(owner: self, message: message, info: opened, user: whom)
                 self.ringing[id] = incoming
                 // The ring a push reported to the system, now on the line; or one during a call, answered busy.
                 if SystemCalls.shared.ringArrived(incoming) { return }
@@ -801,6 +909,12 @@ public final class RealtimeCalls: @unchecked Sendable {
         }
     }
 
+    /// Whom a token of the realtime server is for: its `sub`. The server checks the token itself; this only reads it.
+    static func subject(of token: String?) -> String? {
+        guard let token, let payload = Realtime.payload(token) else { return nil }
+        return user(payload["sub"])
+    }
+
     /// A user id as the relay takes it: a number for an id of digits, written as the number is (`42`, not `042`), and any
     /// other id as the text it is, as the realtime server reads them (a UUID, `auth0|5f7c…`).
     static func userValue(_ user: String) -> Any {
@@ -835,16 +949,18 @@ public extension Realtime {
 
     /// Starts a call with a token from your own server (`realtime.callToken( user, to )` there), and rings the person it
     /// names on every tab and device they have open. A token rings once, so get a new one for each call. Throws its code.
+    /// `secret` as in `calls.startCall`, for an app with keys of its own.
     @MainActor
-    func startCall(_ token: String) async throws -> Call {
-        try await calls.startCall(token)
+    func startCall(_ token: String, secret: Data? = nil) async throws -> Call {
+        try await calls.startCall(token, secret: secret)
     }
 
     /// Joins a group call with a token from your own server (`realtime.groupCallToken( user, name, options )` there), which
     /// says what this user may do in it. Someone taken out of the call needs a new token to come back. Throws its code.
+    /// `secret` as in `calls.joinGroupCall`, for an app with keys of its own.
     @MainActor
-    func joinGroupCall(_ token: String) async throws -> GroupCall {
-        try await calls.joinGroupCall(token)
+    func joinGroupCall(_ token: String, secret: Data? = nil) async throws -> GroupCall {
+        try await calls.joinGroupCall(token, secret: secret)
     }
 
     /// Joins a live stream as your own server says (`realtime.streamToken( user, name, options )` there). A token lasts ten
@@ -913,6 +1029,8 @@ public final class IncomingCall: @unchecked Sendable {
     public let from: String
     public let info: JSONValue
     public let type: CallType
+    /// Whom it rings, on a phone rung for several users (`RealtimeCalls.ring(for:)`).
+    public let user: String?
     /// The group call it rings into, for a ring into one; nil for a call between two people.
     public let group: String?
     public private(set) var state: State = .ringing
@@ -921,17 +1039,21 @@ public final class IncomingCall: @unchecked Sendable {
     /// rung, which a call from a token of the app's server carries inside the caller's info.
     let pair: Any?
     let ring: String?
+    /// The ring as the app's own keys are asked about it.
+    private let asked: CallRing
     private unowned let owner: RealtimeCalls
     private var overHandlers = CallHandlers<String>()
 
-    init(owner: RealtimeCalls, message: [String: Any], info: JSONValue) {
+    init(owner: RealtimeCalls, message: [String: Any], info: JSONValue, user: String? = nil) {
         self.owner = owner
+        self.user = user
         id = message["id"] as? String ?? ""
         call = message["call"] as? String ?? ""
         from = message["from"].map { "\($0)" } ?? ""
         let opened = Self.opened(info)
-        self.info = opened.info
         type = (message["type"] as? String) == "audio" ? .audio : .video
+        asked = CallRing(id: id, call: call, from: from, user: user, type: type, info: opened.info)
+        self.info = Self.named(opened.info, by: RealtimeCalls.keys?.open(asked))
         group = (message["group"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         pair = message["pair"] as? [Any]
         ring = opened.ring ?? message["ring"] as? String
@@ -944,6 +1066,22 @@ public final class IncomingCall: @unchecked Sendable {
         fields["_ring"] = nil
         return (fields.isEmpty ? .null : .object(fields), ring)
     }
+
+    /// The info with who calls as the app's own keys say, where they do.
+    static func named(_ info: JSONValue, by opened: OpenedRing?) -> JSONValue {
+        named(info, by: opened.map { KnownPerson(name: $0.name, avatar: $0.avatar) })
+    }
+
+    static func named(_ info: JSONValue, by known: KnownPerson?) -> JSONValue {
+        guard let known, known.name != nil || known.avatar != nil else { return info }
+        var fields = info.object ?? [:]
+        if let name = known.name { fields["name"] = .string(name) }
+        if let avatar = known.avatar { fields["avatar"] = .string(avatar) }
+        return .object(fields)
+    }
+
+    /// The secret the two phones share for this call, as the app's own keys open it now: they may have come since it rang.
+    var secret: Data? { RealtimeCalls.keys?.open(asked)?.secret }
 
     /// When it stops ringing, with the reason. On the main queue.
     @discardableResult
@@ -1060,11 +1198,13 @@ public final class Call: @unchecked Sendable {
     /// Carried by a transport of the app's own (`RealtimeCalls.call(over:…)`): no token of the SDK's to renew, and no
     /// group call of the SDK's to add people in.
     private let carried: Bool
+    /// Whether the call's keys were made by the two phones (`CallKeys`).
+    private let ownKeys: Bool
     /// Where the call's room is on the mesh, for a relay that hands one over by its token alone.
     private let roomServer: String?
 
     @MainActor
-    init(owner: RealtimeCalls, id: String, name: String, type: CallType, role: Role, peer: String, peerInfo: JSONValue, request: [String: Any], grant: [String: Any], transport: CallTransport? = nil, roomServer: String? = nil) {
+    init(owner: RealtimeCalls, id: String, name: String, type: CallType, role: Role, peer: String, peerInfo: JSONValue, request: [String: Any], grant: [String: Any], transport: CallTransport? = nil, roomServer: String? = nil, ownKeys: Bool = false) {
         self.owner = owner
         self.id = id
         self.name = name
@@ -1079,8 +1219,9 @@ public final class Call: @unchecked Sendable {
         state = role == .caller ? .ringing : .connecting
         cameraOn = type == .video
         carried = transport != nil
+        self.ownKeys = ownKeys
         self.roomServer = roomServer
-        session = CallSession(transport: transport ?? owner.transport { [weak self] in self?.token ?? "" }, callId: id, video: type == .video, signalKey: grant["key"] as? String ?? "")
+        session = CallSession(transport: transport ?? owner.transport { [weak self] in self?.token ?? "" }, callId: id, video: type == .video, signalKey: grant["key"] as? String ?? "", sealedOnly: ownKeys)
         if !carried { scheduleRenewal((grant["exp"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970 + 3600) }
 
         session.onPeerJoined = { [weak self] in
@@ -1127,7 +1268,8 @@ public final class Call: @unchecked Sendable {
     /// server. `not_supported` for a call on a transport of the app's own, whose product adds people its own way.
     @MainActor
     public func add(_ who: String) async throws -> CallInvite {
-        guard !carried else { throw CallError("not_supported") }
+        // A third person would get the server's key, and this call has another.
+        guard !carried, !ownKeys else { throw CallError("not_supported") }
         guard state == .connected || state == .reconnecting else { throw CallError("not_connected") }
         return try await owner.addTo(groupLink, who: who)
     }
@@ -1168,7 +1310,7 @@ public final class Call: @unchecked Sendable {
         set(.connecting)
         stopMedia()
         Task { @MainActor in
-            let room = self.owner.handoffRoom(name: self.name, ticket: ticket.at(self.roomServer), mediaKey: self.mediaKey, microphone: self.microphoneOn, camera: self.cameraOn)
+            let room = self.owner.handoffRoom(name: self.name, ticket: ticket.at(self.roomServer), mediaKey: self.mediaKey, microphone: self.microphoneOn, camera: self.cameraOn, ownKeys: self.ownKeys)
             self.room = room
             room.onState { [weak self] state in
                 switch state {
@@ -1382,6 +1524,8 @@ public final class Call: @unchecked Sendable {
 
     @MainActor
     private func openMedia() async {
+        // Before anything starts the audio unit, for a call the system is not told of too.
+        CallAudio.prepareStack(video: type == .video)
         if await CallPermissions.microphone() {
             let track = CallMedia.shared.startMicrophone()
             CallMedia.shared.setMicrophoneEnabled(microphoneOn)

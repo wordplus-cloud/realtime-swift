@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 @_spi(WordPlusModules) import WordPlusRealtime
@@ -300,10 +301,10 @@ public final class SystemCalls: NSObject {
     // MARK: - The line
 
     /// What a line brings of this phone, so its user's calls ring it: nil until PushKit gave a token.
-    func linePush() -> JSONValue? {
+    func linePush(for user: String = "") -> JSONValue? {
         guard let token = pushToken, let topic = Bundle.main.bundleIdentifier else { return nil }
         return .object([
-            "device": .string(Self.device),
+            "device": .string(Self.device(for: user)),
             "platform": .string("ios"),
             "token": .string(token),
             "env": .string(PushEnvironment.current),
@@ -312,8 +313,19 @@ public final class SystemCalls: NSObject {
     }
 
     /// What `unline` brings at sign-out: this phone rings for nobody any more.
-    func unlinePush() -> JSONValue? {
-        pushToken == nil ? nil : .object(["device": .string(Self.device)])
+    func unlinePush(for user: String = "") -> JSONValue? {
+        pushToken == nil ? nil : .object(["device": .string(Self.device(for: user))])
+    }
+
+    /// What the line of a user names this phone by: the install's id, and for a phone rung for several users one for each,
+    /// as the realtime server rings a device for the user who held a line with it last.
+    static func device(for user: String) -> String {
+        user.isEmpty ? device : device + "-" + mark(of: user)
+    }
+
+    /// A user in a few letters that say nothing of them.
+    static func mark(of user: String) -> String {
+        SHA256.hash(data: Data(user.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
     }
 
     /// The line was held, with what still rings: a ring a push reported that is not among them is over, its push having
@@ -834,10 +846,12 @@ public final class SystemCalls: NSObject {
 
     /// The caller's name from the ring's info, opened with the day's keys kept from the last line: nil when none opens.
     static func callerName(_ ring: PushRing, keys: [String] = DayKeys.load()) -> String? {
-        guard let info = ring.info else { return nil }
         let keyring = Keyring()
         keyring.add(keys)
-        return (keyring.openJSON(info) ?? info)["name"]?.string
+        let info = ring.info.map { keyring.openJSON($0) ?? $0 } ?? .null
+        // The app's own keys first, which may know the caller from `from` alone, with no day key here.
+        let asked = CallRing(id: ring.id, call: ring.call, from: ring.from, user: nil, type: ring.video ? .video : .audio, info: IncomingCall.opened(info).info)
+        return RealtimeCalls.keys?.open(asked)?.name ?? info["name"]?.string
     }
 
     // MARK: - Recents and Siri
@@ -1033,8 +1047,11 @@ final class SystemCalls {
     static let shared = SystemCalls()
     static var isStarted: Bool { false }
     var busy: Bool { false }
-    func linePush() -> JSONValue? { nil }
-    func unlinePush() -> JSONValue? { nil }
+    func linePush(for user: String = "") -> JSONValue? { nil }
+    func unlinePush(for user: String = "") -> JSONValue? { nil }
+    static func mark(of user: String) -> String {
+        SHA256.hash(data: Data(user.utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+    }
     func lineHeld(ringing: Set<String>, askedAt: Date, keyring: Keyring) {}
     func ringArrived(_ incoming: IncomingCall) -> Bool { false }
     func ringOver(_ id: String, reason: String) {}

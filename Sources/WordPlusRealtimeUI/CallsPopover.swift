@@ -26,6 +26,9 @@ final class CallsPopover: UIView {
         case room(icon: String, title: String)
         /// A person's: their picture, their name, and what is on for them now.
         case person(name: String, avatar: String, state: [Pill])
+        /// None drawn, only the name VoiceOver hears the menu by: the dock's Reactions, whose emoji say what it is, as
+        /// the web's row of them has no head.
+        case plain(label: String)
     }
 
     struct Row {
@@ -48,6 +51,31 @@ final class CallsPopover: UIView {
     enum Entry {
         case row(Row)
         case divider
+        /// Emoji to press, the dock's Reactions: each press is `send`'s, and the menu stays. With `more`, More
+        /// Reactions' name, a last button opens the system's emoji keyboard, each emoji typed there sent the same way
+        /// (Any Emoji, where the web opens the site's emoji picker).
+        case emoji([String], more: String?, waitMs: () -> Int, send: (String) -> Void)
+    }
+
+    /// An emoji's button and the space after it: 44 points and 4.
+    private static let emojiStep: CGFloat = 48
+    /// The room menu's padding (8) and the emoji's inset in it (10), on both sides.
+    private static let emojiFrame: CGFloat = 36
+
+    /// Buttons to a line, as the web's `reactionsPerLine`: all of them up to seven, more in even lines, so More
+    /// Reactions never sits on a line of its own; never more than `fitting`.
+    static func emojiPerLine( _ buttons: Int, fitting: Int ) -> Int {
+        let most = max( 1, min( 7, fitting ) )
+        let lines = max( 1, Int( ( Double( buttons ) / Double( most ) ).rounded( .up ) ) )
+
+        return max( 1, Int( ( Double( buttons ) / Double( lines ) ).rounded( .up ) ) )
+    }
+
+    /// The room menu's width for `buttons` emoji on a stage this wide: its lines and no more, as the web's row is.
+    static func emojiWidth( _ buttons: Int, stage: CGFloat ) -> CGFloat {
+        let fitting = Int( ( stage - edge * 2 - emojiFrame + 4 ) / emojiStep )
+
+        return CGFloat( emojiPerLine( buttons, fitting: fitting ) ) * emojiStep - 4 + emojiFrame
     }
 
     private static let gap: CGFloat = 6
@@ -71,6 +99,8 @@ final class CallsPopover: UIView {
     private var link: CADisplayLink?
     private var placedFor: CGRect = .null
     private var closing = false
+    /// More Reactions' keyboard, kept while the menu is open so a redraw does not put it away.
+    private var emojiField: CallsEmojiField?
 
     /// Called once the menu is gone, whichever way it went.
     var onClose: ( () -> Void )?
@@ -170,6 +200,7 @@ final class CallsPopover: UIView {
         closing = true
         link?.invalidate()
         link = nil
+        emojiField?.resignFirstResponder()
 
         UIView.animate( withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.1, animations: {
             self.card.alpha = 0
@@ -277,7 +308,12 @@ final class CallsPopover: UIView {
         drawn = said
         stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
-        stack.addArrangedSubview( headView( head ) )
+        if case let .plain( label ) = head {
+            card.accessibilityLabel = label
+            card.accessibilityContainerType = .semanticGroup
+        } else {
+            stack.addArrangedSubview( headView( head ) )
+        }
 
         for entry in entries {
             switch entry {
@@ -285,8 +321,129 @@ final class CallsPopover: UIView {
                 stack.addArrangedSubview( divider() )
             case .row( let row ):
                 stack.addArrangedSubview( rowView( row ) )
+            case let .emoji( list, more, waitMs, send ):
+                stack.addArrangedSubview( emojiRows( list, more: more, waitMs: waitMs, send: send ) )
             }
         }
+    }
+
+    /// The emoji as buttons a thumb can take (44 points), as many to a line as the web's row puts there and the menu's
+    /// width holds, each named by its emoji for VoiceOver; then More Reactions, where there is one.
+    private func emojiRows( _ list: [ String ], more: String?, waitMs: @escaping () -> Int, send: @escaping ( String ) -> Void ) -> UIView {
+        let rows = UIStackView()
+        rows.axis = .vertical
+        rows.alignment = .leading
+        rows.spacing = 4
+
+        // Read the host's clock when reopening the menu as well as after a tap.
+        func updateButtons(_ stack: UIStackView) {
+            let delay = waitMs()
+            for case let line as UIStackView in stack.arrangedSubviews {
+                for case let button as UIButton in line.arrangedSubviews {
+                    button.isEnabled = delay == 0
+                    button.alpha = delay == 0 ? 1 : 0.42
+                }
+            }
+            if delay > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delay)) { [weak stack] in
+                    if let stack { updateButtons(stack) }
+                }
+            }
+        }
+
+        var buttons: [ UIButton ] = list.map { emoji in
+            let button = UIButton( type: .system )
+            button.setTitle( emoji, for: .normal )
+            button.titleLabel?.font = .systemFont( ofSize: 26 )
+            button.accessibilityLabel = emoji
+            button.addAction( UIAction { [weak rows] _ in
+                send( emoji )
+                if let rows { updateButtons(rows) }
+            }, for: .touchUpInside )
+            return button
+        }
+
+        if let more {
+            let field = emojiField ?? CallsEmojiField()
+
+            // Under the menu's rows, where no press reaches it.
+            if field.superview == nil {
+                emojiField = field
+                card.insertSubview( field, at: 0 )
+            }
+
+            // A pause after a send puts the keyboard away, as the web's picker closes over a row that waits.
+            field.onEmoji = { [weak rows, weak field] emoji in
+                guard waitMs() == 0 else { return }
+
+                send( emoji )
+
+                if let rows { updateButtons( rows ) }
+                if waitMs() > 0 { field?.resignFirstResponder() }
+            }
+
+            let button = UIButton( type: .system )
+            let glyph = CallsIconView( CallsIcons.plus )
+            glyph.color = UIColor( white: 1, alpha: 0.85 )
+            glyph.isUserInteractionEnabled = false
+            glyph.translatesAutoresizingMaskIntoConstraints = false
+            button.addSubview( glyph )
+            button.accessibilityLabel = more
+
+            NSLayoutConstraint.activate( [
+                glyph.widthAnchor.constraint( equalToConstant: 20 ),
+                glyph.heightAnchor.constraint( equalToConstant: 20 ),
+                glyph.centerXAnchor.constraint( equalTo: button.centerXAnchor ),
+                glyph.centerYAnchor.constraint( equalTo: button.centerYAnchor ),
+            ] )
+
+            button.addAction( UIAction { [weak field] _ in
+                guard let field else { return }
+
+                if field.isFirstResponder {
+                    field.resignFirstResponder()
+                } else {
+                    // The keys first: the call's window gives them to the page beside it, and a field in a window
+                    // that is not key gets no keyboard.
+                    field.window?.makeKey()
+                    field.becomeFirstResponder()
+                }
+            }, for: .touchUpInside )
+
+            buttons.append( button )
+        }
+
+        let fitting = Int( ( width - Self.emojiFrame + 4 ) / Self.emojiStep )
+        let perLine = Self.emojiPerLine( buttons.count, fitting: fitting )
+
+        for start in stride( from: 0, to: buttons.count, by: perLine ) {
+            let line = UIStackView()
+            line.axis = .horizontal
+            line.spacing = 4
+
+            for button in buttons[ start ..< min( start + perLine, buttons.count ) ] {
+                button.translatesAutoresizingMaskIntoConstraints = false
+                button.widthAnchor.constraint( equalToConstant: 44 ).isActive = true
+                button.heightAnchor.constraint( equalToConstant: 44 ).isActive = true
+                line.addArrangedSubview( button )
+            }
+
+            rows.addArrangedSubview( line )
+        }
+
+        updateButtons(rows)
+        let holder = UIView()
+        rows.translatesAutoresizingMaskIntoConstraints = false
+        holder.addSubview( rows )
+
+        NSLayoutConstraint.activate( [
+            rows.topAnchor.constraint( equalTo: holder.topAnchor, constant: 4 ),
+            rows.bottomAnchor.constraint( equalTo: holder.bottomAnchor, constant: -4 ),
+            rows.leadingAnchor.constraint( equalTo: holder.leadingAnchor, constant: 10 ),
+            rows.trailingAnchor.constraint( lessThanOrEqualTo: holder.trailingAnchor, constant: -10 ),
+        ] )
+
+        return holder
     }
 
     private func fingerprint( _ head: Head, _ entries: [ Entry ] ) -> String {
@@ -295,11 +452,13 @@ final class CallsPopover: UIView {
         switch head {
         case let .room( icon, title ): parts.append( "room|\( icon )|\( title )" )
         case let .person( name, avatar, state ): parts.append( "person|\( name )|\( avatar )|" + state.map { "\( $0.label ),\( $0.tone )" }.joined( separator: ";" ) )
+        case let .plain( label ): parts.append( "plain|\( label )" )
         }
 
         for entry in entries {
             switch entry {
             case .divider: parts.append( "-" )
+            case let .emoji( list, more, _, _ ): parts.append( "emoji|" + list.joined( separator: " " ) + "|" + ( more ?? "" ) )
             case .row( let row ):
                 parts.append( [ row.key, row.icon, row.label, row.note ?? "", String( describing: row.on ), "\( row.danger )", "\( row.highlight )", "\( row.disabled )", "\( busy.contains( row.key ) )" ].joined( separator: "|" ) )
             }
@@ -390,6 +549,9 @@ final class CallsPopover: UIView {
 
             line.addArrangedSubview( picture )
             line.addArrangedSubview( who )
+
+        case .plain:
+            break
         }
 
         holder.addSubview( line )
@@ -655,6 +817,49 @@ private final class CallsPopoverRow: UIView {
         UIView.animate( withDuration: 0.25, delay: 0.05, options: [ .allowUserInteraction ] ) { self.backgroundColor = was }
 
         onPress?()
+    }
+}
+
+/// More Reactions' emoji, from the system's keyboard: a field no one sees, whose keyboard opens on the emoji where the
+/// person has that keyboard (the ABC one where not, its globe key a press away), each emoji typed in it handed on and
+/// the field emptied for the next. Text, numbers and several emoji at once are the host's to refuse.
+final class CallsEmojiField: UITextField {
+    var onEmoji: ( ( String ) -> Void )?
+
+    // The keyboard keeps the mode this field asks for only where the field names a context of its own.
+    override var textInputContextIdentifier: String? { "" }
+
+    override var textInputMode: UITextInputMode? {
+        UITextInputMode.activeInputModes.first { $0.primaryLanguage == "emoji" } ?? super.textInputMode
+    }
+
+    init() {
+        super.init( frame: CGRect( x: 0, y: 0, width: 1, height: 1 ) )
+
+        alpha = 0.02
+        tintColor = .clear
+        keyboardAppearance = .dark
+        autocorrectionType = .no
+        autocapitalizationType = .none
+        spellCheckingType = .no
+        smartInsertDeleteType = .no
+        inputAssistantItem.leadingBarButtonGroups = []
+        inputAssistantItem.trailingBarButtonGroups = []
+        isAccessibilityElement = false
+
+        addAction( UIAction { [weak self] _ in self?.typed() }, for: .editingChanged )
+    }
+
+    required init?( coder: NSCoder ) { fatalError( "init(coder:) has not been implemented" ) }
+
+    private func typed() {
+        let text = self.text ?? ""
+
+        self.text = ""
+
+        for character in text {
+            onEmoji?( String( character ) )
+        }
     }
 }
 

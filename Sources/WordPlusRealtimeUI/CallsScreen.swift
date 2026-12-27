@@ -186,6 +186,7 @@ final class CallsScreen: UIViewController {
     /// A viewer's only way to ask to speak in a broadcast room. The web draws
     /// it on exactly the same condition and nowhere else.
     private var handButton: CallsButton?
+    private var reactionsButton: CallsButton?
 
     /// A call with more than two people. Not the same question as `inRoom`: a
     /// direct call the server moved into a room has a roster too, and it is
@@ -229,6 +230,7 @@ final class CallsScreen: UIViewController {
 
     private var phase = "idle"
     private var isVideoCall = false
+    private var reactionPlacement = "random"
     private var avatarURL = ""
 
     /// The last name this call was able to put to the person.
@@ -1732,6 +1734,15 @@ final class CallsScreen: UIViewController {
 
         let devices = CallsDevices(context: { [weak self] in self?.devicesContext }, traffic: traffic)
 
+        devices.onHideReactions = { [weak self] hidden in
+            UserDefaults.standard.set(hidden, forKey: CallsEngine.shared.reactionPreferenceKey)
+            self?.hideReactions = hidden
+            if hidden {
+                self?.risingLayer.subviews.forEach { $0.removeFromSuperview() }
+                self?.grid.clearReactions()
+            }
+        }
+
         devices.onClose = { [weak self, weak devices] in
             guard let self = self, self.devices === devices else { return }
             self.devices = nil
@@ -1889,8 +1900,134 @@ final class CallsScreen: UIViewController {
 
     /// The tile whose menu is open is outlined, and Host Controls latched while its own is.
     private func drawModerating() {
-        grid.moderating = popoverKey == "room" ? nil : popoverKey
+        grid.moderating = popoverKey == "room" || popoverKey == "reactions" ? nil : popoverKey
         drawHostControls()
+        reactionsButton?.isOn = popoverKey == "reactions"
+    }
+
+    // MARK: Reactions
+
+    /// Reactions on the dock once the call is up, where the host's call has them (`CallsEngine.offersReactions`); its
+    /// menu goes with it.
+    private func drawReactions() {
+        let shown = phase == "in_progress" && CallsEngine.shared.offersReactions
+
+        reactionsButton?.isHidden = !shown
+        reactionsButton?.isOn = popoverKey == "reactions"
+
+        if !shown, popoverKey == "reactions" { closePopover() }
+    }
+
+    /// The emoji in a row with no head, as the web's, and More Reactions after them where the host's call takes any
+    /// emoji. The menu is as wide as its lines.
+    private func toggleReactions() {
+        let engine = CallsEngine.shared
+        let buttons = engine.reactionsOffered.count + ( engine.reactionsAny ? 1 : 0 )
+        let width = CallsPopover.emojiWidth( buttons, stage: view.bounds.width )
+
+        togglePopover(key: "reactions", anchor: { [weak self] in self?.reactionsButton }, side: .above, align: .start, width: width, room: true) {
+            guard engine.offersReactions else { return nil }
+
+            let more = engine.reactionsAny ? CallsTheme.string( "more_reactions", fallback: "More Reactions" ) : nil
+
+            return ( .plain( label: CallsTheme.string( "reactions", fallback: "Reactions" ) ),
+                     [ .emoji( engine.reactionsOffered, more: more, waitMs: { engine.reactionWaitMs() }, send: { engine.sendReaction( $0 ) } ) ] )
+        }
+    }
+
+    private lazy var hideReactions = UserDefaults.standard.bool(forKey: CallsEngine.shared.reactionPreferenceKey)
+
+    /// Where reactions rise: over the stage, under the dock, never taking a touch.
+    private lazy var risingLayer: UIView = {
+        let layer = UIView()
+        layer.isUserInteractionEnabled = false
+        layer.clipsToBounds = true
+        layer.frame = view.bounds
+        layer.autoresizingMask = [ .flexibleWidth, .flexibleHeight ]
+        view.insertSubview( layer, belowSubview: dock )
+        return layer
+    }()
+
+    /// Someone's reaction, this user's own too (`from` "me"): it rises in the area chosen by the host
+    /// with their name for four seconds, as the web's does, and shows on their tile in a group call. With Reduce Motion,
+    /// on the tile alone. At most thirty rise at once, the oldest going first.
+    func showReaction(_ emoji: String, from: String, name: String) {
+        guard !hideReactions else { return }
+        grid.showReaction(emoji, on: from)
+
+        guard !UIAccessibility.isReduceMotionEnabled, view.window != nil else { return }
+
+        let layer = risingLayer
+
+        while layer.subviews.count >= 30 { layer.subviews.first?.removeFromSuperview() }
+
+        let item = UIStackView()
+        item.axis = .vertical
+        item.alignment = .center
+        item.spacing = 2
+
+        let glyph = UILabel()
+        glyph.text = emoji
+        glyph.font = .systemFont( ofSize: 34 )
+        item.addArrangedSubview( glyph )
+
+        if !name.isEmpty {
+            let label = UILabel()
+            label.text = name
+            label.font = .systemFont( ofSize: 12, weight: .semibold )
+            label.textColor = .white
+            label.lineBreakMode = .byTruncatingTail
+
+            let pill = UIView()
+            pill.backgroundColor = UIColor( white: 0, alpha: 0.55 )
+            pill.layer.cornerRadius = 9
+            pill.addSubview( label )
+            label.translatesAutoresizingMaskIntoConstraints = false
+
+            NSLayoutConstraint.activate( [
+                label.topAnchor.constraint( equalTo: pill.topAnchor, constant: 2 ),
+                label.bottomAnchor.constraint( equalTo: pill.bottomAnchor, constant: -2 ),
+                label.leadingAnchor.constraint( equalTo: pill.leadingAnchor, constant: 8 ),
+                label.trailingAnchor.constraint( equalTo: pill.trailingAnchor, constant: -8 ),
+                label.widthAnchor.constraint( lessThanOrEqualToConstant: 120 ),
+            ] )
+
+            item.addArrangedSubview( pill )
+        }
+
+        let size = item.systemLayoutSizeFitting( UIView.layoutFittingCompressedSize )
+        let bounds = layer.bounds
+        let band: ClosedRange<CGFloat>
+        switch reactionPlacement {
+        case "left": band = 0 ... 0.24
+        case "center": band = 0.38 ... 0.62
+        case "right": band = 0.76 ... 1
+        default: band = 0 ... 1
+        }
+        let safe = view.safeAreaInsets
+        let space = max(0, bounds.width - safe.left - safe.right - size.width)
+        let margin = min(18, space / 2)
+        let x = safe.left + margin + (space - 2 * margin) * CGFloat.random(in: band)
+        let bottom = bounds.height - dock.frame.height - 40 - size.height
+        let room = max(0, bottom - safe.top - 8)
+        let lift = room * CGFloat.random(in: 0 ... 0.24)
+        item.frame = CGRect( origin: CGPoint(x: x, y: bottom - lift), size: size )
+        layer.addSubview( item )
+
+        // Keep the movement continuous while opacity fades independently at either end.
+        let drift = CGFloat.random(in: -margin ... margin)
+        let fade = CAKeyframeAnimation(keyPath: "opacity")
+        fade.values = [0, 1, 1, 0]
+        fade.keyTimes = [0, 0.06, 0.76, 1]
+        fade.duration = 4
+        item.layer.opacity = 0
+        item.layer.add(fade, forKey: "reactionFade")
+        let move = UIViewPropertyAnimator(duration: 4, controlPoint1: CGPoint(x: 0.25, y: 0.32),
+                                          controlPoint2: CGPoint(x: 0.62, y: 0.86)) {
+            item.transform = CGAffineTransform(translationX: drift, y: lift - room * 0.82)
+        }
+        move.addCompletion { _ in item.removeFromSuperview() }
+        move.startAnimation()
     }
 
     /// Host Controls for a moderator in a room: latched while its menu is open, amber while a room rule holds
@@ -2169,6 +2306,16 @@ final class CallsScreen: UIViewController {
         hand.accessibilityLabel = CallsTheme.string("raise_hand", fallback: "Raise Hand")
         handButton = hand
 
+        // Reactions, where the host's call has them (`CallsEngine.offersReactions`): the emoji it offers in a menu
+        // above the dock, each press sent to everyone in the call, the menu kept open for another, as the web's.
+        let react = CallsButton(icon: CallsIcons.reaction, tone: .latch) { [weak self] in
+            self?.toggleReactions()
+        }
+
+        react.isHidden = true
+        react.accessibilityLabel = CallsTheme.string("reactions", fallback: "Reactions")
+        reactionsButton = react
+
         let share = CallsButton(icon: CallsIcons.screenShare, tone: .latch) { [weak self] in
             guard let self = self, let button = self.shareButton else { return }
 
@@ -2284,14 +2431,14 @@ final class CallsScreen: UIViewController {
         chatButton = chat
         drawChatButton()
 
-        for control in [answer, chat, settings, flip, camera, mute, locked, speaker, pip, share, add, hand, host, end] {
+        for control in [answer, chat, settings, flip, camera, mute, locked, speaker, pip, share, add, hand, react, host, end] {
             dock.row.addArrangedSubview(control)
         }
 
         // By the ids a host arranges them by (CallsPieces), in this order.
         ourControls = zip(
-            [ "answer", "chat", "settings", "flip", "camera", "mute", "speaker", "pip", "share", "add", "hand", "host", "end" ],
-            [ answer, chat, settings, flip, camera, mute, speaker, pip, share, add, hand, host, end ] as [UIView]
+            [ "answer", "chat", "settings", "flip", "camera", "mute", "speaker", "pip", "share", "add", "hand", "react", "host", "end" ],
+            [ answer, chat, settings, flip, camera, mute, speaker, pip, share, add, hand, react, host, end ] as [UIView]
         ).map { CallsControl(id: $0.0, view: $0.1) }
 
         view.addSubview(dock)
@@ -2524,12 +2671,11 @@ final class CallsScreen: UIViewController {
         answerButton?.isHidden = !ringingIn
         speakerButton?.isHidden = ringingIn
 
-        // Both are offered whatever the call was placed as: a camera can be
-        // switched on in the middle of an audio call, and the web offers it
-        // there too. Turning it round is only worth offering once there is
-        // something to turn.
-        cameraButton?.isHidden = false
-        flipButton?.isHidden = !camera
+        // A host can keep a direct audio call audio-only.
+        let cameraAllowed = state["cameraAllowed"] as? Bool ?? true
+        reactionPlacement = state["reactionPlacement"] as? String ?? "random"
+        cameraButton?.isHidden = !cameraAllowed
+        flipButton?.isHidden = !cameraAllowed || !camera
 
         // A control that says the opposite of what it does is worse than one
         // that says nothing, so these follow the state they are in.
@@ -2572,6 +2718,7 @@ final class CallsScreen: UIViewController {
 
         applyPublishControls()
         applyRoomControls()
+        drawReactions()
 
         // A room rule that flipped (everyone muted, the lock, broadcast mode)
         // turns over in an open Host Controls too.
@@ -3245,7 +3392,10 @@ final class CallsScreen: UIViewController {
         inRoom = !participants.isEmpty
         roster = participants
 
-        if !inRoom { closePopover() }
+        // The room's menus go with the room: Host Controls and a person's. Reactions are a call between two's as well,
+        // whose roster is always empty, and that menu goes only when the call stops offering them (drawReactions):
+        // closed here, it shut whenever a call between two was drawn again, its keyboard with it.
+        if !inRoom, popoverKey != "reactions" { closePopover() }
 
         // A group call is a grid, and a grid does not fit in a PiP window, so
         // the window shows one person of it, as the web's does.
@@ -3334,18 +3484,20 @@ final class CallsScreen: UIViewController {
     private func applyRoomControls() {
         drawHostControls()
 
-        // A group *audio* room is an audio room. The camera in a direct audio
-        // call can be switched on half way through and the web offers it; in a
-        // room that would publish video into a room nobody is watching video
-        // in, and the web offers no camera there at all.
+        // Audio rooms never offer a camera.
         if isGroupCall && !isVideoCall {
             cameraButton?.isHidden = true
             flipButton?.isHidden = true
         }
 
-        // Raising a hand is the one thing a viewer in a broadcast room can do,
-        // and the only condition the web draws the button on.
-        let asking = isGroupCall && callMode == "broadcast" && !canPublish && !canModerate && CallsEngine.shared.offersAct("hand")
+        // Raising a hand is the one thing a viewer in a broadcast room can do.
+        // Where the host lets everyone raise one (`handsForAll`), it is also
+        // how anyone asks for the next turn, in either mode, a moderator too,
+        // as a meeting's host can and as the web's dock offers it then. Only
+        // where the call takes hands.
+        let viewer = callMode == "broadcast" && !canPublish && !canModerate
+        let asking = isGroupCall && CallsEngine.shared.offersAct("hand")
+            && (viewer || CallsEngine.shared.handsForAll)
 
         handButton?.isHidden = !asking
         handButton?.isOn = handRaised
@@ -3370,7 +3522,7 @@ final class CallsScreen: UIViewController {
         // microphone or camera meanwhile, so their buttons would do nothing.
         // Last, over what each rule above put back.
         if isGroupCall && phase != "in_progress" {
-            for button in [settingsButton, muteButton, lockedMicButton, cameraButton, flipButton, speakerButton, pipButton, shareButton, handButton, hostControlsButton] {
+            for button in [settingsButton, muteButton, lockedMicButton, cameraButton, flipButton, speakerButton, pipButton, shareButton, handButton, reactionsButton, hostControlsButton] {
                 button?.isHidden = true
             }
         }
@@ -3606,6 +3758,36 @@ final class CallsScreenHost {
 
     var isShowing: Bool { window != nil }
 
+    /// The field on the call being typed in (More Reactions' emoji, a ban's length), from its keyboard coming up to its
+    /// going, whichever way it goes: `typing`.
+    private weak var typingIn: UITextField?
+
+    private init() {
+        let center = NotificationCenter.default
+
+        center.addObserver( forName: UITextField.textDidBeginEditingNotification, object: nil, queue: nil ) { [weak self] note in
+            guard let self, let field = note.object as? UITextField, let window = self.window, field.window === window else { return }
+
+            self.typingIn = field
+            self.setTyping( true )
+        }
+
+        center.addObserver( forName: UITextField.textDidEndEditingNotification, object: nil, queue: nil ) { [weak self] note in
+            guard let self, let field = note.object as? UITextField, field === self.typingIn else { return }
+
+            self.typingIn = nil
+            self.setTyping( false )
+        }
+
+        // The call's window giving up the keys put its keyboard away and left the field the first responder, and the
+        // keyboard came back by itself at the next press on the call, a row's emoji included. It goes for good.
+        center.addObserver( forName: UIWindow.didResignKeyNotification, object: nil, queue: nil ) { [weak self] note in
+            guard let self, self.typing, let window = self.window, ( note.object as? UIWindow ) === window else { return }
+
+            window.endEditing( true )
+        }
+    }
+
     /// Everything below touches a window, a view controller or a layer, and
     /// the callers are as often LiveKit's capture and room queues, or
     /// Capacitor's plugin queue, as they are the main thread. The hop lives
@@ -3701,10 +3883,14 @@ final class CallsScreenHost {
     /// says. With no frame the chat is not shown.
     func setFrame(_ rect: CGRect?, chat: Bool = false) {
         onMain {
-            self.framed = rect
             self.chatShown = rect != nil && chat
             self.screen?.setChatShown(self.chatShown)
 
+            // A box measured while the call's own keyboard squeezes the page is not where the call goes (`typing`).
+            // No box at all is: the page has taken the call away.
+            if self.typing, rect != nil, self.framed != nil { return }
+
+            self.framed = rect
             self.applyFrame()
         }
     }
@@ -3712,7 +3898,30 @@ final class CallsScreenHost {
     /// Whether the page shows the chat beside the call, as it last said.
     private var chatShown = false
 
+    /// The call's own keyboard is up (`typingIn`). The page's web view is squeezed by any keyboard, the call's too, and
+    /// it moves the call's box as it is; followed, that shrank a call over the whole screen to the strip above the
+    /// keyboard and gave the keys back to the page, which put the keyboard away at once. Meanwhile the window keeps its
+    /// frame and the keys. Once the keyboard goes, the frame it had before is put back with the keys where the page's
+    /// composer needs them, and the page's next box, sent as its web view grows back, places it from there.
+    private var typing = false
+
+    func setTyping(_ on: Bool) {
+        onMain {
+            guard self.typing != on else { return }
+
+            self.typing = on
+
+            if !on { self.applyFrame() }
+        }
+    }
+
+    /// What the window is placed by now (`setFrame`, `typing`), for the tests.
+    var pageBox: CGRect? { framed }
+
     private func applyFrame() {
+        // Its frame and the keys stay as they are while its own keyboard is up (`typing`); a layout pass asks too.
+        guard !typing || framed == nil else { return }
+
         guard let window = window, let scene = window.windowScene else { return }
 
         guard let rect = framed else {
@@ -3845,11 +4054,18 @@ final class CallsScreenHost {
     }
 
     func hide() {
-        onMain { self.window?.isHidden = true }
+        onMain {
+            // Its keyboard goes with it, and the hold on the frame with that.
+            self.screen?.view.endEditing(true)
+            self.window?.isHidden = true
+        }
     }
 
     func dismiss() {
         onMain {
+            self.screen?.view.endEditing(true)
+            self.typingIn = nil
+            self.typing = false
             self.framed = nil
             self.window?.isHidden = true
             self.window?.rootViewController = nil

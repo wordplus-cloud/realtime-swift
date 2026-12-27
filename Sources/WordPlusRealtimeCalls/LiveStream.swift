@@ -382,7 +382,7 @@ public final class LiveStream {
             if published.contains(ObjectIdentifier(track)) { try await track.mute() } else { try await track.stop() }
         }
         camera = on && localVideo != nil
-        changed()
+        refreshTiles()
     }
 
     public func setMicrophone(_ on: Bool) async throws {
@@ -398,7 +398,7 @@ public final class LiveStream {
             try await track.mute()
         }
         microphone = on && localAudio != nil
-        changed()
+        refreshTiles()
     }
 
     /// Shares this phone's screen, or stops, for a host or a guest on stage. To share it needs the app's broadcast extension
@@ -654,7 +654,10 @@ public final class LiveStream {
         if video && next == .live && was != .live && role == .viewer && room == nil {
             watch(after: was == .idle ? Double.random(in: 0...Self.liveJitter) : 0)
         }
-        if next == .ended { stopMedia() }
+        // Only the stream ending stops what this app sends. A stream that ended before is said ended twice as a host comes
+        // back to it, by the join and then by the chat's hello, and the hello comes while the host may already be
+        // previewing for the next go-live, which stopping then took away.
+        if next == .ended && was != .ended { stopMedia() }
         changed()
     }
 

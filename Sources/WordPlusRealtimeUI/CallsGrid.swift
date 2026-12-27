@@ -85,6 +85,19 @@ final class CallsGrid: UIView, UIScrollViewDelegate {
     }
 
     /// Where a person's menu opens: the ⋯ on their tile while it shows, else the tile; nil when they have no tile.
+    /// Someone's reaction on their tile for as long as it shows (`CallsScreen.showReaction`): `identity` is theirs, or
+    /// "me" for this user's own. Nothing where they have no tile on this page.
+    func showReaction(_ emoji: String, on identity: String) {
+        let tile = tiles.first { tile in
+            guard let person = tile.person else { return false }
+            return identity == "me" ? person.isLocal : person.identity == identity
+        }
+
+        tile?.showReaction(emoji)
+    }
+
+    func clearReactions() { tiles.forEach { $0.hideReaction() } }
+
     func manageAnchor(_ identity: String) -> UIView? {
         guard let tile = tiles.first(where: { $0.person?.identity == identity }) else { return nil }
 
@@ -183,6 +196,9 @@ final class CallsGrid: UIView, UIScrollViewDelegate {
         /// A spotlighted tile's label, beside the name, for everyone: the web's `.wplus-call-spotlight-label`, a star
         /// and the word on the accent.
         let spotlightPill = UIView()
+        /// Their last reaction, in the top start corner while it shows (`showReaction`), the web's `.wplus-tile-reaction`.
+        let reactionMark = UILabel()
+        private var reactionHide: DispatchWorkItem?
         let spotlightStar = CallsIconView(CallsIcons.star)
         let spotlightLabel = UILabel()
         private var spotlit = false
@@ -352,7 +368,17 @@ final class CallsGrid: UIView, UIScrollViewDelegate {
             tap.isEnabled = false
             addGestureRecognizer(tap)
 
+            reactionMark.font = .systemFont(ofSize: 24)
+            reactionMark.textAlignment = .center
+            reactionMark.backgroundColor = UIColor(white: 0, alpha: 0.45)
+            reactionMark.layer.cornerRadius = 20
+            reactionMark.clipsToBounds = true
+            reactionMark.isHidden = true
+            reactionMark.isUserInteractionEnabled = false
+            reactionMark.isAccessibilityElement = false
+
             addSubview(spotlightPill)
+            addSubview(reactionMark)
             addSubview(handChip)
             addSubview(micChip)
             addSubview(viewer)
@@ -557,6 +583,9 @@ final class CallsGrid: UIView, UIScrollViewDelegate {
 
         fileprivate func bind(_ cell: Cell) {
             let who = cell.person
+
+            // A tile given to someone else drops the last one's reaction.
+            if person?.identity != who.identity { hideReaction() }
             // A shared screen is what the person meant to be looked at, so it
             // takes the tile — and their camera goes in the corner of the same
             // tile rather than being lost, exactly as the web's item does.
@@ -721,10 +750,59 @@ final class CallsGrid: UIView, UIScrollViewDelegate {
         /// The host's view over this tile (CallsPieces).
         private var piece: UIView?
 
+        /// A repeat renews the four seconds without animating the same glyph again.
+        func showReaction(_ emoji: String) {
+            reactionHide?.cancel()
+            let changed = reactionMark.text != emoji
+            let fading = reactionMark.alpha == 0
+            if changed {
+                reactionMark.text = emoji
+                reactionMark.alpha = 0
+            }
+            reactionMark.isHidden = false
+            bringSubviewToFront(reactionMark)
+
+            if changed || fading {
+                UIView.animate(withDuration: 0.16, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+                    self.reactionMark.alpha = 1
+                }
+            }
+
+            let hide = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+
+                UIView.animate(withDuration: 0.4, animations: {
+                    self.reactionMark.alpha = 0
+                }, completion: { finished in
+                    if finished && self.reactionMark.alpha == 0 { self.hideReaction() }
+                })
+            }
+
+            reactionHide = hide
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.6, execute: hide)
+        }
+
+        func hideReaction() {
+            reactionHide?.cancel()
+            reactionHide = nil
+            reactionMark.layer.removeAllAnimations()
+            reactionMark.isHidden = true
+            reactionMark.text = nil
+            reactionMark.alpha = 1
+        }
+
         override func layoutSubviews() {
             super.layoutSubviews()
 
             if isRow { layoutRow() } else { layoutTile() }
+
+            // A row's mark sits on its start, a tile's in its top start corner, mirrored where the layout reads right
+            // to left.
+            let mark: CGFloat = isRow ? 32 : 40
+            let start: CGFloat = effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.width - 8 - mark : 8
+            reactionMark.frame = CGRect(x: start, y: isRow ? (bounds.height - mark) / 2 : 8, width: mark, height: mark)
+            reactionMark.layer.cornerRadius = mark / 2
+            reactionMark.font = .systemFont(ofSize: isRow ? 19 : 24)
 
             reconnecting.frame = bounds
             optimizing.frame = bounds
@@ -1080,7 +1158,8 @@ final class CallsGrid: UIView, UIScrollViewDelegate {
     /// leaves.
     private func rebind() {
         // Labeled Spotlight, for everyone, as the main tiles are drawn.
-        let spotlit = Set(CallsSpotlight.spotlit(cells.map(\.person), spotlight: spotlight))
+        let spotlitOrder = CallsSpotlight.spotlit(cells.map(\.person), spotlight: spotlight)
+        let spotlit = Set(spotlitOrder)
 
         for (index, cell) in cells.enumerated() where index < tiles.count {
             tiles[index].isRow = audioRoom
@@ -1088,7 +1167,9 @@ final class CallsGrid: UIView, UIScrollViewDelegate {
             // Tiles are reused as people come and go: the outline, the label and the pin follow the person.
             tiles[index].moderating = moderating != nil && cell.person.identity == moderating
             tiles[index].setSpotlit(spotlit.contains(cell.person.identity))
-            tiles[index].setPins(offered: pinsOffered, pinned: pinned.contains(cell.person.identity))
+            // Pin for Me only where a pin shows (CallsSpotlight.pinOffered): not under a spotlight, a pinned tile's Unpin kept.
+            let offered = pinsOffered && CallsSpotlight.pinOffered(cell.person.identity, pinned: pinned, spotlit: spotlitOrder)
+            tiles[index].setPins(offered: offered, pinned: pinned.contains(cell.person.identity))
         }
 
         setNeedsLayout()

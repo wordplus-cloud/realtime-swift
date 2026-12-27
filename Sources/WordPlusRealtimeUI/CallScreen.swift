@@ -235,6 +235,7 @@ public final class CallScreen {
     }
 
     private var showing: Showing?
+    private var clock = CallClock()
     /// The recording of the group call on the screen, as this app knows it.
     private var recording = CallRecordingState()
     /// A host's asks to this user, one a device (`id`, `device`, `by` the host's identity), the oldest first; the answers
@@ -863,6 +864,7 @@ public final class CallScreen {
 
     private func close() {
         showing = nil
+        clock = CallClock()
         CallsEngine.shared.onMicrophoneLevel = nil
         CallsEngine.shared.onPreferCamera = nil
         CallsEngine.shared.canModerate = false
@@ -1010,6 +1012,7 @@ public final class CallScreen {
 
         return [
             "phase": phase,
+            "durationMs": clock.milliseconds( phase: phase ),
             "trouble": phase == "reconnecting" ? "peer" : NSNull(),
             "type": isVideo ? "video" : "audio",
             "group": group,
@@ -1267,5 +1270,20 @@ struct CallRecordingState {
             return nil
         }
         return one
+    }
+}
+
+/// How long the call on the screen has been on, which the screen counts from. It starts as the call connects, goes on
+/// while it reconnects or moves to a room, and starts anew with the next call.
+struct CallClock {
+    private var since: Date?
+
+    mutating func milliseconds( phase: String, now: Date = Date() ) -> Int {
+        switch phase {
+        case "in_progress": since = since ?? now
+        case "idle", "ringing_in", "ringing_out": since = nil
+        default: break
+        }
+        return since.map { Int( now.timeIntervalSince( $0 ) * 1000 ) } ?? 0
     }
 }

@@ -16,6 +16,8 @@ The names are those of the browser: `join`, `on`, `emit`, `emitWithAck`, `volati
 
 **Apps come with a subscription.** [Choose your connections](https://www.wordplus.cloud/pricing#apps), starting from 1,000, and your WordPlus Cloud account gets its **Apps** page.
 
+**The app of a WordPress site** with a WordPlus Cloud subscription has its rooms, presence and events on that subscription: it connects with the key of the site, and WordPress is its server ([mobile apps on WordPress](https://docs.wordplus.cloud/wordpress/mobile-apps/)).
+
 Use the app you made for your website (**Apps** in your WordPlus Cloud account), so the app and the site share rooms and users. A native app has no address to list: it is let in by itself.
 
 ## 2. Install
@@ -24,7 +26,7 @@ In Xcode, **File → Add Package Dependencies**, then `https://github.com/wordpl
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/wordplus-cloud/realtime-swift", from: "1.1.0"),
+    .package(url: "https://github.com/wordplus-cloud/realtime-swift", from: "1.2.0"),
 ],
 targets: [
     .target(name: "Shop", dependencies: [

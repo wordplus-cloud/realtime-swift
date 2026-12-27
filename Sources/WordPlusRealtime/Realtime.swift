@@ -685,7 +685,9 @@ public final class Realtime: @unchecked Sendable {
         return room.range(of: source, options: .regularExpression) != nil
     }
 
-    static func payload(_ token: String) -> JSONValue? {
+    /// What a signed token says, read and not checked.
+    @_spi(WordPlusModules)
+    public static func payload(_ token: String) -> JSONValue? {
         let parts = token.split(separator: ".")
         guard parts.count == 3, let data = Base64URL.decode(String(parts[1])) else { return nil }
         return String(data: data, encoding: .utf8).flatMap(JSONValue.parse)

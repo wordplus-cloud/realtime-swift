@@ -25,6 +25,38 @@ A room your server declares `public` is not sealed, unless it says `seal: true`:
 
 An encrypted call is encrypted on the phone, with a key your server makes from its local key and gives only to the people in the call: our relays and media servers carry what they cannot read ([calls](calls.md), [live streams](streams.md#what-wordplus-cloud-sees)).
 
+### Calls on keys only the phones have
+
+A call can go on keys that not even your own server holds, for an app that already seals things between its users' phones:
+
+1. **The phone that starts the call draws 32 random bytes** and seals them for the other phones, with your app's own encryption.
+2. **They reach the others sealed:** for a call between two in the token's `info`, which your route passes on to `callToken()`, and for a group call in a message of your own.
+3. **Each phone makes the call's keys of the opened bytes:** `rt.startCall(token, secret: secret)` and `rt.joinGroupCall(token, secret: secret)`. A call that rings is opened by your own `CallKeys`, also while the app was closed:
+
+```swift
+import WordPlusRealtimeCalls
+
+final class MyCallKeys: CallKeys {
+    // The secret of a call that rings, and who calls as this phone knows them.
+    func open(_ ring: CallRing) -> OpenedRing? {
+        OpenedRing(name: nameOf(ring.from), secret: opened(ring.info["secret"]))
+    }
+
+    // Somebody in a group call, where your server doesn't know its users' names.
+    func person(_ user: String, in call: String) -> KnownPerson? { KnownPerson(name: nameOf(user)) }
+}
+
+// As the app launches, before anything rings.
+RealtimeCalls.keys = MyCallKeys()
+```
+
+`nameOf` and `opened` (which answers `Data?`) stand for your own code. `person` may be left out.
+
+- **With `keys` set, the server's keys are not used for any call:** one without its secret throws `no_key`, and one that rings without it can't be answered.
+- **Nothing in the clear is taken:** not a signal of the call that isn't sealed, and not a track in a group call that isn't encrypted.
+- **The key of a group call stays the same while it lasts.** To keep out someone who had it, end the call and start another.
+- **Not yet:** adding a third person to a call between two.
+
 ## How the app gets its keys
 
 - **At sign-in,** in your server `config()`: the key of the user, the day keys and the user identity, which `RealtimeOptions(config:base:headers:)` takes.

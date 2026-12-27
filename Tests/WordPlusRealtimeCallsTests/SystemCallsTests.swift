@@ -1,4 +1,8 @@
 import XCTest
+#if os(iOS)
+import AVFoundation
+import LiveKitWebRTC
+#endif
 @testable @_spi(WordPlusModules) import WordPlusRealtime
 @testable import WordPlusRealtimeCalls
 
@@ -71,6 +75,22 @@ final class SystemCallsTests: XCTestCase {
     }
 
     #if os(iOS)
+    /// The stack puts the session on its own configuration as its audio unit starts, so that one has to have an input,
+    /// whatever the app had played before: without one the other side heard nothing for the whole call.
+    func testTheStackIsToldACallRecords() throws {
+        try AVAudioSession.sharedInstance().setCategory(.playback)
+        CallAudio.configure(video: false)
+        var stack = LKRTCAudioSessionConfiguration.webRTC()
+        XCTAssertEqual(stack.category, AVAudioSession.Category.playAndRecord.rawValue)
+        XCTAssertEqual(stack.mode, AVAudioSession.Mode.voiceChat.rawValue)
+        XCTAssertFalse(stack.categoryOptions.contains(.defaultToSpeaker), "a call of sound alone starts at the ear")
+
+        CallAudio.prepareStack(video: true)
+        stack = LKRTCAudioSessionConfiguration.webRTC()
+        XCTAssertEqual(stack.mode, AVAudioSession.Mode.videoChat.rawValue)
+        XCTAssertTrue(stack.categoryOptions.contains(.defaultToSpeaker))
+    }
+
     func testRecentsHandsBackTheHandlesTheCallsWereReportedWith() throws {
         let person = try XCTUnwrap(Intents.callBack(handle: "wordplus:34", video: true))
         XCTAssertEqual(person.user, "34")

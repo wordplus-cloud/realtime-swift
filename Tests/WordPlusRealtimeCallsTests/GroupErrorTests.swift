@@ -38,6 +38,39 @@ final class GroupErrorTests: XCTestCase {
         XCTAssertEqual(heard.map(\.source), ["camera"])
     }
 
+    func testACameraThatCannotOpenIsOff() async throws {
+        let (rt, call) = group()
+        defer { withExtendedLifetime(rt) {} }
+        call.room(call.liveKitRoom, didCompleteReconnectWithMode: .quick)
+        await mainSettled()
+        XCTAssertEqual(call.state, .connected)
+        let told = expectation(description: "told")
+        call.onError { _ in told.fulfill() }
+        var shown: [Bool] = []
+        call.onPeople { shown.append(call.camera) }
+        call.camera = true
+        XCTAssertTrue(call.camera, "on while it opens")
+        await fulfillment(of: [told], timeout: 10)
+        await mainSettled()
+        XCTAssertFalse(call.camera, "nothing is sent, so no screen may show it as on")
+        XCTAssertEqual(shown.last, false, "and whoever draws it hears of it")
+    }
+
+    func testOnesOwnMicrophoneGoingOutIsTold() async {
+        let (rt, call) = group()
+        defer { withExtendedLifetime(rt) {} }
+        var told = 0
+        call.onPeople { told += 1 }
+        let me = call.liveKitRoom.localParticipant
+        let publication = LocalTrackPublication(info: .with { $0.source = .microphone }, participant: me)
+        call.room(call.liveKitRoom, participant: me, didPublishTrack: publication)
+        await mainSettled()
+        XCTAssertEqual(told, 1, "with nobody else there, nothing else says that it is on")
+        call.room(call.liveKitRoom, participant: me, didUnpublishTrack: publication)
+        await mainSettled()
+        XCTAssertEqual(told, 2)
+    }
+
     func testACameraStoppedThatWasNeverOnSaysNothing() async {
         let (rt, call) = group()
         defer { withExtendedLifetime(rt) {} }

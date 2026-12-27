@@ -61,6 +61,7 @@ final class CallsDevices: UIView {
 
     /// Called once the panel is gone, whichever way it went.
     var onClose: ( () -> Void )?
+    var onHideReactions: ( ( Bool ) -> Void )?
     /// The camera chosen in its menu: `true` for the front one.
     var onChooseCamera: ( ( Bool ) -> Void )?
 
@@ -117,6 +118,25 @@ final class CallsDevices: UIView {
 
         stack.addArrangedSubview( microphoneRow )
         stack.addArrangedSubview( speakerRow )
+
+        if CallsEngine.shared.hasReactions {
+            let label = UILabel()
+            label.text = CallsTheme.string( "hide_reactions", fallback: "Hide Reactions" )
+            label.font = .systemFont( ofSize: 14, weight: .medium )
+            label.textColor = .white
+            label.numberOfLines = 0
+            label.isAccessibilityElement = false
+            let toggle = UISwitch()
+            toggle.accessibilityLabel = label.text
+            toggle.isOn = UserDefaults.standard.bool( forKey: CallsEngine.shared.reactionPreferenceKey )
+            toggle.addAction( UIAction { [weak self, weak toggle] _ in
+                if let toggle { self?.onHideReactions?(toggle.isOn) }
+            }, for: .valueChanged )
+            let line = UIStackView( arrangedSubviews: [label, toggle] )
+            line.spacing = 12
+            line.alignment = .center
+            stack.addArrangedSubview( Self.padded( line, UIEdgeInsets( top: 8, left: 8, bottom: 8, right: 8 ) ) )
+        }
 
         // The system's own list of outputs: the route picker, pressed for the person from the speaker's row.
         routePicker.isHidden = true

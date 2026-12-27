@@ -21,7 +21,7 @@ enum CallsConfigStore {
 }
 
 /// One of the dock's buttons as the host may arrange them: ours by their id (`answer`, `chat`, `settings`, `flip`,
-/// `camera`, `mute`, `speaker`, `pip`, `share`, `add`, `hand`, `host`, `end`), with the view the screen built, or one of
+/// `camera`, `mute`, `speaker`, `pip`, `share`, `add`, `hand`, `react`, `host`, `end`), with the view the screen built, or one of
 /// the host's own. `chat` shows only where the host gives the screen a chat toggle (`onToggleChat`), `add` only where it
 /// gives whom to add (`CallsAddPersonStore`).
 struct CallsControl {
@@ -130,6 +130,31 @@ final class CallsEngine {
 
     /// A group call is joined with the camera and the microphone off and says so over the dock (the join notice).
     var devicesOnJoin = false
+
+    /// Everyone in a group call may raise a hand, those who can send and moderators too, in either mode: the dock's
+    /// hand is theirs as well as a viewer's in broadcast mode, where the call takes hands. Off, the hand is a broadcast
+    /// viewer's alone, as the SDK's calls keep it.
+    var handsForAll = false
+
+    /// Emoji reactions, where the app's call has them (the web's call screens' `reactions`): the emoji the dock's
+    /// Reactions offers, in order, and the send, which the app takes to everyone in the call and answers by showing it
+    /// here too (`CallsScreen.showReaction`). No emoji, or no send (someone who only watches, who still sees the
+    /// others'), and the dock has no Reactions. The SDK's calls have none.
+    var reactionsOffered: [String] = []
+    /// Any Emoji (the web's `reactions.any`): More Reactions after the emoji offered opens the system's emoji, and any
+    /// single emoji goes. On with no emoji offered, the dock's Reactions holds More Reactions alone.
+    var reactionsAny = false
+    var reactionBlocks: Set<String>?
+    var reactionPreferenceKey = "wordplus-call-hide-reactions"
+    var hasReactions: Bool { !reactionsOffered.isEmpty || reactionsAny }
+    var onReaction: ((String) -> Void)?
+    var reactionWaitMs: () -> Int = { 0 }
+
+    var offersReactions: Bool { onReaction != nil && hasReactions }
+
+    func sendReaction(_ emoji: String) {
+        onReaction?(emoji)
+    }
 
     /// The user's own choice about the join notice, where the host keeps one (the web's `joinNotice`): nil keeps none,
     /// and the notice offers no Do Not Show Again; false, said with it, and the notice no longer shows.

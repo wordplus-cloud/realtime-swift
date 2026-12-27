@@ -44,6 +44,9 @@ final class CallSession: NSObject {
     private let transport: CallTransport
     private var signaling: CallSignaling!
     private let cipher: CallCipher?
+    /// Whether the key was made by the two phones: nothing goes out or is taken unsealed then. Anyone on the way could
+    /// otherwise put a plain offer of their own in, and be the other side.
+    private let sealedOnly: Bool
     private var peer: CallPeer?
     private var polite = true
     private var generation = -1
@@ -93,11 +96,12 @@ final class CallSession: NSObject {
     private static let renewMinGap: TimeInterval = 60
     private static let iceServersBudget: TimeInterval = 2
 
-    init(transport: CallTransport, callId: String, video: Bool, signalKey: String) {
+    init(transport: CallTransport, callId: String, video: Bool, signalKey: String, sealedOnly: Bool = false) {
         self.transport = transport
         self.callId = callId
         self.video = video
         cipher = CallCipher(secret: signalKey)
+        self.sealedOnly = sealedOnly
         super.init()
         signaling = CallSignaling(transport: transport, callId: callId) { [weak self] message in self?.serverMessage(message) }
     }
@@ -363,8 +367,8 @@ final class CallSession: NSObject {
     private func sendSignal(_ body: [String: Any], needsPeer: Bool = true) {
         guard !ended, !needsPeer || peer != nil else { return }
         let generation = self.generation
-        let wire = cipher?.seal(body) ?? body
         let kind = body["kind"] as? String ?? "signal"
+        guard let wire = cipher?.seal(body) ?? (sealedOnly ? nil : body) else { return trace("\(kind) not sent: it could not be sealed") }
         let sentFor = peer
         signaling.signal(generation: generation, body: wire) { [weak self] reply in
             guard let self, !self.ended else { return }
@@ -386,6 +390,8 @@ final class CallSession: NSObject {
         if CallCipher.isSealed(body) {
             guard let opened = cipher?.open(body) else { return trace("a signal could not be opened") }
             body = opened
+        } else if sealedOnly {
+            return trace("a signal that was not sealed is refused")
         }
         var open = envelope
         open["body"] = body

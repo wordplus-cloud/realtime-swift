@@ -32,6 +32,10 @@ enum CallsIcons {
     static let swapVideos = "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8|M21 3v5h-5|M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16|M8 16H3v5"
     static let chevronDown = "m6 9 6 6 6-6"
     static let raiseHand = "M7 11V5a2 2 0 1 1 4 0v6M11 11V3a2 2 0 1 1 4 0v8M15 11V5a2 2 0 1 1 4 0v9a8 8 0 0 1-8 8H9a4 4 0 0 1-4-4l-2-5 1.5-1.5L7 13"
+    /// The dock's Reactions, the web's `reaction`.
+    static let reaction = "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0zM8 14.5s1.5 2.5 4 2.5 4-2.5 4-2.5M9 10h.01M15 10h.01"
+    /// More Reactions after the emoji offered, the web's `plus`.
+    static let plus = "M5 12h14|M12 5v14"
     /// A microphone a moderator keeps off: a speaker crossed out, the web's `mute`.
     static let silenced = "M11 4.702a.7.7 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.7.7 0 0 0 11 19.298z|m16.5 14.5 5-5|m16.5 9.5 5 5"
     /// The moderation menus' glyphs, the web's own (icon.tsx).

@@ -45,11 +45,20 @@ final class SpotlightTests: XCTestCase {
         XCTAssertEqual( CallsSpotlight.main( people, spotlight: [ "user_3" ], pinned: [ "user_2" ], broadcast: true ), [ "user_3" ] )
         // Nobody in it: this user's pins in the order pinned, someone gone no longer one.
         XCTAssertEqual( CallsSpotlight.main( people, spotlight: [], pinned: [ "user_3", "user_7", "user_2" ], broadcast: false ), [ "user_3", "user_2" ] )
-        // In broadcast mode the speakers after the pins, a viewer not.
-        XCTAssertEqual( CallsSpotlight.main( people, spotlight: [], pinned: [ "user_3" ], broadcast: true ), [ "user_3", "user_1", "user_2", "user_4" ] )
+        // In broadcast mode a pin alone, the speakers only without one, a viewer not.
+        XCTAssertEqual( CallsSpotlight.main( people, spotlight: [], pinned: [ "user_3" ], broadcast: true ), [ "user_3" ] )
+        XCTAssertEqual( CallsSpotlight.main( people, spotlight: [], pinned: [], broadcast: true ), [ "user_1", "user_2", "user_3", "user_4" ] )
         XCTAssertEqual( CallsSpotlight.main( people, spotlight: [], pinned: [], broadcast: false ), [] )
         // A spotlight of someone who left is nobody's: the pins show.
         XCTAssertEqual( CallsSpotlight.main( people, spotlight: [ "user_9" ], pinned: [ "user_2" ], broadcast: false ), [ "user_2" ] )
+    }
+
+    func testPinForMeOnlyWhereAPinShows() {
+        // Nobody in the spotlight: offered for anyone.
+        XCTAssertTrue( CallsSpotlight.pinOffered( "user_2", pinned: [], spotlit: [] ) )
+        // Someone in it: not offered, but a tile already pinned keeps its Unpin for Me.
+        XCTAssertFalse( CallsSpotlight.pinOffered( "user_2", pinned: [], spotlit: [ "user_3" ] ) )
+        XCTAssertTrue( CallsSpotlight.pinOffered( "user_2", pinned: [ "user_2" ], spotlit: [ "user_3" ] ) )
     }
 
     func testPinsOnAndOffAndForThoseStillThere() {
@@ -170,8 +179,9 @@ final class SpotlightTests: XCTestCase {
         let other = personMenu( screen, people[ 1 ] )
         XCTAssertTrue( other.contains( "Spotlight for Everyone" ) )
         XCTAssertTrue( other.contains( "Their tile is the main one for everyone in the call." ) )
-        XCTAssertTrue( other.contains( "Pin for Me" ) )
-        XCTAssertTrue( other.contains( "On your screen once nobody is in the spotlight." ) )
+        // Pin for Me waits on no spotlight: not offered under one (CallsSpotlight.pinOffered).
+        XCTAssertFalse( other.contains( "Pin for Me" ) )
+        XCTAssertFalse( other.contains( "On your screen once nobody is in the spotlight." ) )
         XCTAssertFalse( other.contains( "Pin Participant" ) )
 
         let spotlit = personMenu( screen, people[ 2 ] )

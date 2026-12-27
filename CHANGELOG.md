@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.2.0 - 2026-12-27
+
+Every name that worked in 1.1.1 still works.
+
+### New
+
+- **Calls on keys only the phones have,** for an app whose own server must not be able to listen in. Set
+  `RealtimeCalls.keys` to a `CallKeys` of yours as the app launches: it opens the secret that came sealed with a ring
+  (`open( _: )`), also with the app closed. A call you start or join takes its secret in `rt.startCall( token, secret: )`
+  and `rt.joinGroupCall( token, secret: )`. The keys your server hands out are not used then, a call without a secret
+  throws `no_key`, and no unsealed signal or unencrypted track is taken. `call.add( token )` throws `not_supported` on
+  such a call.
+- **People named by the phone,** for an app whose server doesn't know its users' names: the caller by `open( _: )`, and
+  everybody in a group call by `CallKeys.person( _:in: )`.
+- **A phone that is several users** rings for each of them: `rt.calls.ring( for: [ "user-1", "user-2" ] )`, and
+  `incoming.user` says whom. Your calls route is asked for each with the user as `as` in the body, and has to check that
+  the request is that user's.
+
+### Fixed
+
+- The other side of a call between two hears the iPhone where the system runs no call: without `SystemCalls`, in mainland
+  China and on a simulator. The microphone never started there in an app that had played nothing before, or only played,
+  and nothing said so.
+- A group call's screen shows this app's microphone and camera as they are. With nobody else in the call, a microphone
+  turned on from the app's code was shown as off while it was sent. And a camera or microphone that could not be sent
+  stayed on in `camera` and `microphone`: it is off now, after `onError`.
+- The call screen's clock goes on through a call. It started again at every change, such as the other side's microphone.
+- A live stream's host sees their own picture from `preview()` on. It stayed black until the stream went live.
+- The host's own picture is a mirror with the front camera alone, so what the back one shows reads the right way round.
+
 ## 1.1.1 - 2026-11-18
 
 ### Fixed

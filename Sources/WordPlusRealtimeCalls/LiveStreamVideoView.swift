@@ -64,7 +64,8 @@ public final class LiveStreamVideoView: UIView {
         let shown = tile.flatMap { id in stream.tiles.first { $0.identity == id } } ?? (tile == nil ? stream.mainTile : nil)
         let track = stream.videoTrack(of: shown)
         if video.track !== track { video.track = track }
-        video.mirrorMode = shown?.local == true ? .mirror : .off
+        // One's own front camera as a mirror. The back one as it is, or what it shows reads backwards.
+        video.mirrorMode = shown?.local == true ? .auto : .off
         // A picture comes at the size its view asks: a viewer's choice of layer (`setQuality`) is that layer's size.
         let density = stream.chosenLayer(of: shown).flatMap { LiveStreamPicture.density(for: $0, in: bounds.size, fills: fills) }
         video.adaptiveStreamPixelDensity = density.map { .fixed($0) } ?? .auto
